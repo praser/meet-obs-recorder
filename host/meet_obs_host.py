@@ -8,6 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+TRANSCRIBE_SCRIPT = Path(__file__).resolve().parents[1] / "transcribe.sh"
 CONFIG_PATH = Path.home() / "Library/Application Support/obs-studio/plugin_config/obs-websocket/config.json"
 
 
@@ -60,7 +61,16 @@ def _clear_stale_sentinels(config_path):
         marker.unlink(missing_ok=True)
 
 
-def handle(msg, *, config_path=CONFIG_PATH, run=subprocess.run):
+def _post_process(path, popen):
+    if not Path(path).is_file():
+        return {"ok": False, "error": f"arquivo não encontrado: {path}"}
+    # Detached so it outlives this host process (Chrome ends it after the reply).
+    popen([str(TRANSCRIBE_SCRIPT), str(path)], start_new_session=True,
+          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return {"ok": True}
+
+
+def handle(msg, *, config_path=CONFIG_PATH, run=subprocess.run, popen=subprocess.Popen):
     try:
         cmd = msg.get("cmd")
         if cmd == "get-config":
@@ -77,6 +87,8 @@ def handle(msg, *, config_path=CONFIG_PATH, run=subprocess.run):
             return {"ok": True}
         if cmd == "rename":
             return _rename(msg.get("path", ""), msg.get("base", ""))
+        if cmd == "post-process":
+            return _post_process(msg.get("path", ""), popen)
         return {"ok": False, "error": f"comando desconhecido: {cmd}"}
     except Exception as error:  # report every failure to the extension instead of crashing
         return {"ok": False, "error": str(error)}

@@ -31,7 +31,7 @@ function fakeObs({ connectFailures = 0, recordActive = false, scenes = ['Reuniã
   return obs;
 }
 
-function fakeHost({ running = true } = {}) {
+function fakeHost({ running = true, postError = null } = {}) {
   const runningSeq = Array.isArray(running) ? [...running] : null;
   const host = {
     log: [],
@@ -40,6 +40,7 @@ function fakeHost({ running = true } = {}) {
     async launchObs() { host.log.push('launch'); },
     async quitObs() { host.log.push('quit'); },
     async rename(path, base) { host.log.push(['rename', path, base]); return { path: `/rec/${base}.mkv` }; },
+    async postProcess(path) { host.log.push(['post', path]); if (postError) throw new Error(postError); },
   };
   return host;
 }
@@ -213,4 +214,21 @@ test('relaunches OBS if it exits during the connect retries', async () => {
   await rec.tabInCall(1, 'abc-defg-hij');
   assert.equal(rec.state, 'recording');
   assert.ok(host.log.includes('launch'));
+});
+
+test('starts transcription of the renamed file before quitting OBS', async () => {
+  const { rec, host } = setup({ obs: fakeObs({ connectFailures: 1 }), host: fakeHost({ running: false }) });
+  await rec.tabInCall(1, 'abc-defg-hij');
+  await rec.tabLeft(1);
+  const post = host.log.findIndex((l) => l[0] === 'post');
+  assert.deepEqual(host.log[post], ['post', '/rec/2026-12-17 14-03 Meet abc-defg-hij.mkv']);
+  assert.ok(post < host.log.indexOf('quit'));
+});
+
+test('transcription start failure notifies and still quits OBS', async () => {
+  const { rec, host, notes } = setup({ obs: fakeObs({ connectFailures: 1 }), host: fakeHost({ running: false, postError: 'sem script' }) });
+  await rec.tabInCall(1, 'abc-defg-hij');
+  await rec.tabLeft(1);
+  assert.deepEqual(notes, ['Falha ao iniciar a transcrição: sem script']);
+  assert.equal(host.log.at(-1), 'quit');
 });

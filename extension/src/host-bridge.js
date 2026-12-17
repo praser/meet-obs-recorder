@@ -22,6 +22,9 @@ export function createHostBridge(sendNativeMessage = (name, msg) => chrome.runti
     async quitObs() {
       await send({ cmd: 'quit-obs' });
     },
+    async postProcess(path) {
+      await send({ cmd: 'post-process', path });
+    },
     async rename(path, base) {
       return { path: (await send({ cmd: 'rename', path, base })).path };
     },
