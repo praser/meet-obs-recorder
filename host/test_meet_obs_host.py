@@ -138,6 +138,13 @@ class HostTest(unittest.TestCase):
                         popen=lambda *a, **k: self.fail("should not spawn"))
         self.assertFalse(resp["ok"])
 
+    def test_emit_spawns_webhook_delivery(self):
+        spawned = []
+        resp = h.handle({"cmd": "emit", "event": "meeting.started", "data": {"x": 1}}, config_path=self.config,
+                        spawn_emit=lambda event, data: spawned.append((event, data)))
+        self.assertEqual(resp, {"ok": True})
+        self.assertEqual(spawned, [("meeting.started", {"x": 1})])
+
     def test_unknown_command(self):
         resp = h.handle({"cmd": "format-disk"}, config_path=self.config)
         self.assertFalse(resp["ok"])

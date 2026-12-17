@@ -8,6 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import webhooks
+
 TRANSCRIBE_SCRIPT = Path(__file__).resolve().parents[1] / "transcribe.sh"
 CONFIG_PATH = Path.home() / "Library/Application Support/obs-studio/plugin_config/obs-websocket/config.json"
 
@@ -70,7 +72,8 @@ def _post_process(path, popen):
     return {"ok": True}
 
 
-def handle(msg, *, config_path=CONFIG_PATH, run=subprocess.run, popen=subprocess.Popen):
+def handle(msg, *, config_path=CONFIG_PATH, run=subprocess.run, popen=subprocess.Popen,
+           spawn_emit=webhooks.spawn_emit):
     try:
         cmd = msg.get("cmd")
         if cmd == "get-config":
@@ -87,6 +90,9 @@ def handle(msg, *, config_path=CONFIG_PATH, run=subprocess.run, popen=subprocess
             return {"ok": True}
         if cmd == "rename":
             return _rename(msg.get("path", ""), msg.get("base", ""))
+        if cmd == "emit":
+            spawn_emit(msg["event"], msg.get("data") or {})
+            return {"ok": True}
         if cmd == "post-process":
             return _post_process(msg.get("path", ""), popen)
         return {"ok": False, "error": f"comando desconhecido: {cmd}"}
