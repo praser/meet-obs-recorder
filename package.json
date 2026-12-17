@@ -1,0 +1,9 @@
+{
+  "name": "meet-obs-recorder",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test --test-timeout=5000 \"extension/test/**/*.test.mjs\"",
+    "test:all": "npm test && python3 -m unittest discover -s host && zsh tests/install.test.sh"
+  }
+}

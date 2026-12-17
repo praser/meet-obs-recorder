@@ -1,0 +1,92 @@
+"""Native messaging host for the Meet → OBS Recorder Chrome extension.
+
+Reads one length-prefixed JSON request from stdin, writes one response, exits.
+"""
+import json
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+CONFIG_PATH = Path.home() / "Library/Application Support/obs-studio/plugin_config/obs-websocket/config.json"
+
+
+def read_message(stream):
+    header = stream.read(4)
+    if len(header) < 4:
+        return None
+    (length,) = struct.unpack("<I", header)
+    return json.loads(stream.read(length).decode("utf-8"))
+
+
+def write_message(stream, obj):
+    data = json.dumps(obj).encode("utf-8")
+    stream.write(struct.pack("<I", len(data)))
+    stream.write(data)
+    stream.flush()
+
+
+def _get_config(config_path):
+    cfg = json.loads(Path(config_path).read_text())
+    password = cfg.get("server_password", "") if cfg.get("auth_required", True) else ""
+    return {"ok": True, "port": cfg.get("server_port", 4455), "password": password, "enabled": bool(cfg.get("server_enabled"))}
+
+
+def _rename(path, base):
+    if not base or "/" in base or base in (".", ".."):
+        return {"ok": False, "error": "nome inválido"}
+    src = Path(path)
+    if not src.is_file():
+        return {"ok": False, "error": f"arquivo não encontrado: {path}"}
+    target = src.with_name(base + src.suffix)
+    n = 2
+    while target.exists():
+        target = src.with_name(f"{base} ({n}){src.suffix}")
+        n += 1
+    src.rename(target)
+    return {"ok": True, "path": str(target)}
+
+
+def _obs_running(run):
+    return run(["pgrep", "-x", "OBS"], capture_output=True).returncode == 0
+
+
+def _clear_stale_sentinels(config_path):
+    """OBS 33 can crash while quitting (ScreenCaptureKit audio), leaving run_* markers that make
+    the next launch stop at the "not shut down correctly / Safe Mode" dialog. Only call when OBS
+    is not running, so every marker is stale."""
+    sentinel_dir = Path(config_path).parents[2] / ".sentinel"
+    for marker in sentinel_dir.glob("run_*"):
+        marker.unlink(missing_ok=True)
+
+
+def handle(msg, *, config_path=CONFIG_PATH, run=subprocess.run):
+    try:
+        cmd = msg.get("cmd")
+        if cmd == "get-config":
+            return _get_config(config_path)
+        if cmd == "is-obs-running":
+            return {"ok": True, "running": _obs_running(run)}
+        if cmd == "launch-obs":
+            if not _obs_running(run):
+                _clear_stale_sentinels(config_path)
+            run(["open", "-g", "-a", "OBS", "--args", "--minimize-to-tray", "--disable-shutdown-check"], check=True)
+            return {"ok": True}
+        if cmd == "quit-obs":
+            run(["osascript", "-e", "with timeout of 10 seconds", "-e", 'quit app "OBS"', "-e", "end timeout"], check=True)
+            return {"ok": True}
+        if cmd == "rename":
+            return _rename(msg.get("path", ""), msg.get("base", ""))
+        return {"ok": False, "error": f"comando desconhecido: {cmd}"}
+    except Exception as error:  # report every failure to the extension instead of crashing
+        return {"ok": False, "error": str(error)}
+
+
+def main():
+    msg = read_message(sys.stdin.buffer)
+    if msg is not None:
+        write_message(sys.stdout.buffer, handle(msg))
+
+
+if __name__ == "__main__":
+    main()
