@@ -108,6 +108,29 @@ def _conflicts(conn, user_id, meeting_id, key, size):
     return other is not None or job is not None
 
 
+def _complete_conflicts(conn, user_id, meeting_id, upload_id):
+    """Concluir este envio disputaria a reunião: outro envio já completou ou há job na fila/rodando."""
+    other = conn.execute("SELECT 1 FROM uploads WHERE user_id=? AND meeting_id=? AND status='complete' AND id<>? "
+                         "LIMIT 1", (user_id, meeting_id, upload_id)).fetchone()
+    job = conn.execute("SELECT 1 FROM jobs WHERE user_id=? AND meeting_id=? AND status IN ('queued', 'processing') "
+                       "LIMIT 1", (user_id, meeting_id)).fetchone()
+    return other is not None or job is not None
+
+
+async def _drop_upload(conn, s3, settings, row, *, completed):
+    """Recusa um envio que perdeu a disputa: marca abortado e libera o S3 (fora de transação)."""
+    with _tx(conn):
+        conn.execute("UPDATE uploads SET status='aborted' WHERE id=? AND status='open'", (row["id"],))
+        shared = conn.execute("SELECT 1 FROM uploads WHERE key=? AND status='complete' AND id<>? LIMIT 1",
+                              (row["key"], row["id"])).fetchone()
+    with contextlib.suppress(Exception):
+        if not completed:
+            await run_in_threadpool(s3.abort_multipart, settings.storage, row["key"], row["s3_upload_id"])
+        elif shared is None:  # nunca apaga o objeto de outro envio concluído
+            await run_in_threadpool(s3.delete_object, settings.storage, row["key"])
+    raise HTTPException(409, CONFLICT)
+
+
 def _status_of(row):
     return sorted(int(n) for n in json.loads(row["parts_json"]))
 
@@ -342,6 +365,8 @@ async def complete_upload(upload_id: int, request: Request, user=Depends(auth.ap
     if missing:
         return _missing(missing)
     s3, settings, now = request.app.state.s3, request.app.state.settings, auth.now_of(request)
+    if _complete_conflicts(conn, user["id"], row["meeting_id"], upload_id):
+        await _drop_upload(conn, s3, settings, row, completed=False)
     try:
         await run_in_threadpool(s3.complete_multipart, settings.storage, row["key"], row["s3_upload_id"],
                                 [(int(n), etag) for n, etag in parts.items()])
@@ -353,14 +378,18 @@ async def complete_upload(upload_id: int, request: Request, user=Depends(auth.ap
         current = _upload_row(conn, user, upload_id)
         if current["status"] == "complete":
             return {"status": "complete"}
-        conn.execute("UPDATE uploads SET status='complete', updated_at=? WHERE id=?", (now, upload_id))
-        conn.execute("UPDATE meetings SET status='queued' WHERE user_id=? AND id=?",
-                     (user["id"], row["meeting_id"]))
-        conn.execute("INSERT INTO jobs(user_id, meeting_id, status, updated_at) VALUES (?,?, 'queued', ?)",
-                     (user["id"], row["meeting_id"], now))
-        meeting = conn.execute("SELECT * FROM meetings WHERE user_id=? AND id=?",
-                               (user["id"], row["meeting_id"])).fetchone()
-        hooks.emit(conn, user["id"], "upload.finished", _upload_data(meeting), now=now)
+        lost = _complete_conflicts(conn, user["id"], row["meeting_id"], upload_id)
+        if not lost:
+            conn.execute("UPDATE uploads SET status='complete', updated_at=? WHERE id=?", (now, upload_id))
+            conn.execute("UPDATE meetings SET status='queued' WHERE user_id=? AND id=?",
+                         (user["id"], row["meeting_id"]))
+            conn.execute("INSERT INTO jobs(user_id, meeting_id, status, updated_at) VALUES (?,?, 'queued', ?)",
+                         (user["id"], row["meeting_id"], now))
+            meeting = conn.execute("SELECT * FROM meetings WHERE user_id=? AND id=?",
+                                   (user["id"], row["meeting_id"])).fetchone()
+            hooks.emit(conn, user["id"], "upload.finished", _upload_data(meeting), now=now)
+    if lost:  # outro envio venceu enquanto o S3 concluía este
+        await _drop_upload(conn, s3, settings, row, completed=True)
     return {"status": "complete"}
 
 
