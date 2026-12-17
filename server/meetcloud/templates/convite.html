@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block title %}Convite — Meet{% endblock %}
+{% block content %}
+<h1>Você foi convidado</h1>
+<p>Informe seu e-mail e enviaremos um link para criar sua conta e entrar.</p>
+<form method="post" action="{{ action }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label>E-mail <input type="email" name="email" required autocomplete="email"></label>
+  <button type="submit">Enviar link</button>
+</form>
+{% endblock %}

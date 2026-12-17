@@ -21,5 +21,9 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools]
 packages = ["meetcloud"]
 
+[tool.setuptools.package-data]
+meetcloud = ["templates/*.html"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["../host"]

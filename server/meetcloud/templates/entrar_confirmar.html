@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}Entrar — Meet{% endblock %}
+{% block content %}
+<h1>Entrar no Meet</h1>
+<form method="post" action="{{ action }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit">Entrar</button>
+</form>
+{% endblock %}

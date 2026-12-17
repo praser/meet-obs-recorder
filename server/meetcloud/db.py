@@ -101,6 +101,9 @@ MIGRATIONS = [
         status TEXT NOT NULL DEFAULT 'pending'
     );
     """,
+    """
+    ALTER TABLE login_tokens ADD COLUMN invite_id INTEGER REFERENCES invites(id)
+    """,
 ]
 
 
