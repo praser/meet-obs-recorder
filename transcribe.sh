@@ -7,6 +7,9 @@ ROOT=${0:A:h}
 # O Chrome inicia o ajudante com PATH mínimo; o Homebrew vai no fim para não sobrepor o PATH existente.
 export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
 STT_URL=${STT_URL:-https://stt.praser.nl/v1/audio/transcriptions}
+# Sem STT_LANGUAGE o servidor detecta o idioma; defina (ex.: pt, en) para forçar.
+LANG_ARGS=()
+[[ -n ${STT_LANGUAGE:-} ]] && LANG_ARGS=(-F "language=$STT_LANGUAGE")
 
 notify() {
   osascript -e 'on run argv' -e 'display notification (item 2 of argv) with title (item 1 of argv)' -e 'end run' \
@@ -40,7 +43,7 @@ fail() {
   curl -NsS --fail-with-body "$STT_URL" \
     -F "file=@$BASE.m4a" \
     -F model=Systran/faster-whisper-large-v3 \
-    -F language=pt \
+    "${LANG_ARGS[@]}" \
     -F stream=true \
     | python3 "$ROOT/host/sse_to_text.py" > "$BASE.txt.part" || exit 1
 ) 2>> "$LOGFILE" > /dev/null || fail
