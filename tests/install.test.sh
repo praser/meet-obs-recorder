@@ -27,10 +27,19 @@ LAUNCHER=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['path
 RESP=$(python3 -c "import json,struct,sys; d=json.dumps({'cmd':'get-config'}).encode(); sys.stdout.buffer.write(struct.pack('<I',len(d))+d)" | HOME=$FAKE_HOME "$LAUNCHER" | tail -c +5)
 [[ $RESP == *'"password": "segredo"'* ]] || fail "launcher did not answer get-config: $RESP"
 
+STT_ENV="$FAKE_HOME/.config/meet-obs-recorder/stt.env"
+[[ -f $STT_ENV ]] || fail "stt.env not created"
+[[ $(stat -f %Lp "$STT_ENV") == 600 ]] || fail "stt.env must be 600"
+grep -q "^STT_URL=https://stt.praser.nl/v1/audio/transcriptions$" "$STT_ENV" || fail "stt.env default URL"
+grep -q "^STT_STREAM=true$" "$STT_ENV" || fail "stt.env default stream"
+
 BEFORE=$(cat "$CFG_DIR/config.json" "$MANIFEST" | shasum)
 run_install || fail "second install failed"
 AFTER=$(cat "$CFG_DIR/config.json" "$MANIFEST" | shasum)
 [[ $BEFORE == $AFTER ]] || fail "second install changed files"
+print 'STT_MODEL=meu-modelo' > "$STT_ENV"
+run_install || fail "third install failed"
+[[ "$(cat "$STT_ENV")" == "STT_MODEL=meu-modelo" ]] || fail "install overwrote stt.env"
 
 print '{"server_enabled": false, "server_password": "", "server_port": 4455, "auth_required": false}' > "$CFG_DIR/config.json"
 run_install || fail "install with empty password failed"
