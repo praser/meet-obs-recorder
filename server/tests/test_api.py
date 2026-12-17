@@ -516,6 +516,49 @@ def test_conflict_is_rechecked_inside_transaction(client, conn, alice, fake_s3, 
     assert not fake_s3.multiparts  # o multipart criado foi abortado
 
 
+def test_overlapping_upload_cannot_complete_after_other_completed(client, conn, alice, fake_s3):
+    first = start(client)["upload_id"]
+    put(client, first, 1, b"aaaaaaaa")                         # interrompido
+    second = start(client, filename="outro.mov")["upload_id"]   # passa: o primeiro ainda não terminou
+    for n, chunk in ((2, b"bbbbbbbb"), (3, b"cccc")):
+        put(client, first, n, chunk)
+    assert client.post(f"/api/uploads/{first}/complete", headers=auth()).status_code == 200
+    conn.execute("UPDATE meetings SET status='processing'")
+    conn.execute("UPDATE jobs SET status='processing'")
+    for n, chunk in enumerate((b"xxxxxxxx", b"yyyyyyyy", b"zzzz"), 1):
+        assert put(client, second, n, chunk).status_code == 200
+    r = client.post(f"/api/uploads/{second}/complete", headers=auth())
+    assert r.status_code == 409
+    assert "outro arquivo" in r.json()["error"]
+    assert conn.execute("SELECT count(*) FROM jobs").fetchone()[0] == 1
+    assert conn.execute("SELECT status FROM meetings").fetchone()[0] == "processing"
+    assert conn.execute("SELECT status FROM uploads WHERE id=?", (second,)).fetchone()[0] == "aborted"
+    assert not fake_s3.multiparts                               # multipart do segundo abortado
+    assert not any(k.endswith("/outro.mov") for k in fake_s3.objects)
+
+
+def test_overlapping_complete_conflict_rechecked_inside_transaction(client, conn, alice, fake_s3, settings):
+    first = start(client)["upload_id"]
+    second = start(client, filename="outro.mov")["upload_id"]
+    for uid in (first, second):
+        for n, chunk in enumerate((b"aaaaaaaa", b"bbbbbbbb", b"cccc"), 1):
+            put(client, uid, n, chunk)
+    real = fake_s3.complete_multipart
+
+    def racing_complete(storage, key, upload_id, parts, **kwargs):
+        real(storage, key, upload_id, parts, **kwargs)
+        if key.endswith("/outro.mov"):                          # o primeiro termina enquanto o S3 conclui o segundo
+            other = db.connect(settings.DB_PATH)
+            other.execute("UPDATE uploads SET status='complete' WHERE id=?", (first,))
+            other.close()
+    fake_s3.complete_multipart = racing_complete
+    r = client.post(f"/api/uploads/{second}/complete", headers=auth())
+    assert r.status_code == 409
+    assert conn.execute("SELECT count(*) FROM jobs").fetchone()[0] == 0
+    assert conn.execute("SELECT status FROM uploads WHERE id=?", (second,)).fetchone()[0] == "aborted"
+    assert not any(k.endswith("/outro.mov") for k in fake_s3.objects)  # objeto concluído foi apagado
+
+
 # ---- revisão final: Content-Length e part_size do envio ----
 
 async def asgi_put_raw(app, path, length_header, body_bytes, key="key-a"):
