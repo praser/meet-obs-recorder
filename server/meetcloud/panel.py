@@ -9,6 +9,7 @@ import http.client
 import json
 import logging
 import re
+import time
 
 import pipeline  # host/pipeline.py
 from cryptography.fernet import InvalidToken
@@ -106,36 +107,67 @@ async def meeting_detail(request: Request, meeting_id: str, user=Depends(auth.cu
                  files=_available(conn, user["id"], meeting_id))
 
 
-async def _delete_meetings(conn, s3, storage, user_id, meeting_ids):
-    """Apaga objetos do bucket e depois as linhas. Tudo ou nada: sob o bloqueio de escrita do SQLite
-    (o worker não pega jobs no meio), recusa se alguma reunião está em processamento."""
+def _delete_one(conn, s3, storage, user_id, meeting_id):
+    """Apaga uma reunião (objetos e depois linhas), síncrono, numa conexão da thread atual.
+
+    O bloqueio de escrita só vale nos passos curtos de banco; as chamadas ao S3 rodam sem ele.
+    Passo 1 recusa se está em processamento e tira o job da fila (o worker não pega mais a reunião);
+    passo 3 confere de novo e só então apaga as linhas."""
     with _tx(conn):
-        for meeting_id in meeting_ids:
-            meeting = conn.execute("SELECT status FROM meetings WHERE user_id=? AND id=?",
-                                   (user_id, meeting_id)).fetchone()
-            if meeting is None:
-                continue
-            if meeting["status"] == "processing":
+        meeting = conn.execute("SELECT status FROM meetings WHERE user_id=? AND id=?",
+                               (user_id, meeting_id)).fetchone()
+        if meeting is None:
+            return
+        if meeting["status"] == "processing":
+            raise Refused("A reunião está em processamento. Aguarde terminar para apagar.")
+        had_job = conn.execute("DELETE FROM jobs WHERE user_id=? AND meeting_id=? AND status='queued'",
+                               (user_id, meeting_id)).rowcount > 0
+        uploads = conn.execute("SELECT * FROM uploads WHERE user_id=? AND meeting_id=?",
+                               (user_id, meeting_id)).fetchall()
+    try:
+        for upload in uploads:
+            if upload["status"] == "open":
+                _ignore_404(s3.abort_multipart, s3, storage, upload["key"], upload["s3_upload_id"])
+            for key in sorted({upload["key"], links.derived_key(upload["key"], "audio"),
+                               links.derived_key(upload["key"], "transcript")}):
+                _ignore_404(s3.delete_object, s3, storage, key)
+    except (s3.S3Error, OSError, http.client.HTTPException) as exc:
+        log.error("falha ao apagar objetos do bucket (%s)", type(exc).__name__)
+        if had_job:
+            with _tx(conn):
+                conn.execute("INSERT INTO jobs(user_id, meeting_id, status, updated_at) VALUES (?,?, 'queued', ?)",
+                             (user_id, meeting_id, int(time.time())))
+        raise Refused("A remoção dos arquivos no armazenamento não foi concluída (alguns podem já ter sido "
+                      "removidos). Tente de novo.", 502) from None
+    with _tx(conn):
+        meeting = conn.execute("SELECT status FROM meetings WHERE user_id=? AND id=?",
+                               (user_id, meeting_id)).fetchone()
+        if meeting is not None and meeting["status"] == "processing":
+            raise Refused("A reunião entrou em processamento. Tente apagar novamente depois.")
+        conn.execute("DELETE FROM jobs WHERE user_id=? AND meeting_id=?", (user_id, meeting_id))
+        conn.execute("DELETE FROM uploads WHERE user_id=? AND meeting_id=?", (user_id, meeting_id))
+        conn.execute("DELETE FROM meetings WHERE user_id=? AND id=?", (user_id, meeting_id))
+
+
+def _delete_meetings_sync(conn_factory, s3, storage, user_id, meeting_ids):
+    conn = conn_factory()
+    try:
+        for meeting_id in meeting_ids:  # confere todas antes de apagar qualquer uma
+            row = conn.execute("SELECT status FROM meetings WHERE user_id=? AND id=?",
+                               (user_id, meeting_id)).fetchone()
+            if row is not None and row["status"] == "processing":
                 raise Refused("A reunião está em processamento. Aguarde terminar para apagar.")
-        uploads = conn.execute("SELECT * FROM uploads WHERE user_id=? AND meeting_id IN (%s)"
-                               % ",".join("?" * len(meeting_ids)), (user_id, *meeting_ids)).fetchall() if meeting_ids else []
-        try:
-            for upload in uploads:
-                if upload["status"] == "open":
-                    await run_in_threadpool(_ignore_404, s3.abort_multipart, s3, storage,
-                                            upload["key"], upload["s3_upload_id"])
-                keys = {upload["key"], links.derived_key(upload["key"], "audio"),
-                        links.derived_key(upload["key"], "transcript")}
-                for key in sorted(keys):
-                    await run_in_threadpool(_ignore_404, s3.delete_object, s3, storage, key)
-        except (s3.S3Error, OSError, http.client.HTTPException) as exc:
-            log.error("falha ao apagar objetos do bucket (%s)", type(exc).__name__)
-            raise Refused("Não foi possível apagar os arquivos no armazenamento. Nada foi removido; tente de novo.",
-                          502) from None
-        for meeting_id in meeting_ids:
-            conn.execute("DELETE FROM jobs WHERE user_id=? AND meeting_id=?", (user_id, meeting_id))
-            conn.execute("DELETE FROM uploads WHERE user_id=? AND meeting_id=?", (user_id, meeting_id))
-            conn.execute("DELETE FROM meetings WHERE user_id=? AND id=?", (user_id, meeting_id))
+        for meeting_id in meeting_ids:  # uma transação curta por reunião
+            _delete_one(conn, s3, storage, user_id, meeting_id)
+    finally:
+        conn.close()
+
+
+async def _delete_meetings(request, user_id, meeting_ids):
+    """Tudo (banco e S3) numa única thread, com conexão própria: o laço de eventos nunca espera o S3."""
+    app = request.app
+    await run_in_threadpool(_delete_meetings_sync, app.state.conn_factory, app.state.s3,
+                            app.state.settings.storage, user_id, meeting_ids)
 
 
 def _ignore_404(func, s3, *args):
@@ -152,8 +184,7 @@ async def delete_meeting(request: Request, meeting_id: str, user=Depends(auth.cu
     auth.check_csrf(request, await request.form())
     _own_meeting(conn, user["id"], meeting_id)
     try:
-        await _delete_meetings(conn, request.app.state.s3, request.app.state.settings.storage,
-                               user["id"], [meeting_id])
+        await _delete_meetings(request, user["id"], [meeting_id])
     except Refused as refused:
         return _error(request, user, "Não foi possível apagar", refused.message, refused.status)
     return RedirectResponse("/", status_code=303)
@@ -375,7 +406,7 @@ async def delete_user_data(request: Request, user_id: int, user=Depends(auth.req
         raise HTTPException(404)
     ids = [r["id"] for r in conn.execute("SELECT id FROM meetings WHERE user_id=?", (user_id,)).fetchall()]
     try:
-        await _delete_meetings(conn, request.app.state.s3, request.app.state.settings.storage, user_id, ids)
+        await _delete_meetings(request, user_id, ids)
     except Refused as refused:
         return _error(request, user, "Não foi possível apagar", refused.message, refused.status)
     return RedirectResponse("/dono", status_code=303)

@@ -350,3 +350,75 @@ def test_keys_page_restyled_and_nav(client, conn, outbox_mail):
     assert co.get("/static/style.css").status_code == 200
     a, ca = as_user(client, conn, outbox_mail, "a@example.com")
     assert 'href="/dono"' not in ca.get("/chaves").text
+
+
+# ---------- correções da revisão ----------
+
+def test_delete_does_not_hold_db_lock_during_storage_calls(client, conn, outbox_mail, fake_s3):
+    import threading
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    add_meeting(conn, a, "m1", fake_s3=fake_s3)
+    inside, release = threading.Event(), threading.Event()
+    original = fake_s3.delete_object
+
+    def slow_delete(*args, **kwargs):
+        inside.set()
+        assert release.wait(10)
+        return original(*args, **kwargs)
+    fake_s3.delete_object = slow_delete
+    csrf = page_csrf(ca, "/reunioes/m1")
+    result = {}
+    worker = threading.Thread(target=lambda: result.update(
+        resp=ca.post("/reunioes/m1/apagar", data={"csrf": csrf}, follow_redirects=False)))
+    worker.start()
+    try:
+        assert inside.wait(10)
+        other = TestClient(client.app)
+        login(other, outbox_mail, "a@example.com")  # escreve no banco (sessão) com o delete pausado
+        assert other.post("/chaves", data={"label": "x", "csrf": page_csrf(other)}).status_code == 200
+        assert worker.is_alive()
+    finally:
+        release.set()
+        worker.join(10)
+    assert result["resp"].status_code == 303
+    assert conn.execute("SELECT count(*) FROM meetings").fetchone()[0] == 0
+    assert fake_s3.objects == {}
+
+
+def test_delete_storage_failure_message_and_retry(client, conn, outbox_mail, fake_s3):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    add_meeting(conn, a, "m1", fake_s3=fake_s3, status="queued")
+    original = fake_s3.delete_object
+    calls = []
+
+    def flaky(storage, key, **kw):
+        calls.append(key)
+        if len(calls) == 2:
+            raise fake_s3.S3Error("HTTP 500: x", 500)
+        return original(storage, key, **kw)
+    fake_s3.delete_object = flaky
+    resp = post(ca, "/reunioes/m1/apagar", page="/reunioes/m1")
+    assert resp.status_code == 502 and "Nada foi removido" not in resp.text and "Tente de novo" in resp.text
+    assert conn.execute("SELECT count(*) FROM jobs").fetchone()[0] == 1  # job volta à fila
+    fake_s3.delete_object = original
+    assert post(ca, "/reunioes/m1/apagar", page="/reunioes/m1").status_code == 303
+    assert fake_s3.objects == {}
+
+
+def test_panel_escapes_user_content(client, conn, outbox_mail, settings):
+    import dataclasses
+    client.app.state.settings = dataclasses.replace(settings, ALLOW_PRIVATE_WEBHOOKS_FOR_TESTS=True)
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    add_meeting(conn, a, "m<1>", room="<script>alert(1)</script>")
+    conn.execute("UPDATE meetings SET mac_path=? WHERE user_id=?", ("/x/<script>alert(2)</script>.mov", a))
+    bad_header = post(ca, "/webhooks", hook_form(url="http://127.0.0.1:9/ok", headers="X-<script>alert(3)</script>: v"))
+    assert bad_header.status_code == 400
+    assert post(ca, "/webhooks", hook_form(url="http://127.0.0.1:9/<script>alert(4)</script>")).status_code == 200
+    hid = conn.execute("SELECT id FROM webhooks").fetchone()[0]
+    pages = [ca.get("/"), ca.get("/reunioes/m%3C1%3E"), ca.get("/webhooks"), ca.get(f"/webhooks/{hid}"), bad_header,
+             post(ca, "/conta/idioma", {"language": "<script>alert(5)</script>"}, page="/conta")]
+    for page in pages:
+        assert "<script" not in page.text.lower()
+    assert "&lt;script&gt;alert(1)" in pages[0].text
+    assert "&lt;script&gt;alert(2)" in pages[1].text
+    assert "&lt;script&gt;alert(4)" in pages[2].text and "&lt;script&gt;alert(4)" in pages[3].text
