@@ -145,23 +145,28 @@ async def start_upload(request: Request, user=Depends(auth.api_user), conn=Depen
             with contextlib.suppress(Exception):
                 await run_in_threadpool(s3.abort_multipart, settings.storage, key, s3_upload_id)
         else:
+            refused = False
             with _tx(conn):
                 try:
                     _refuse_if_deleting(conn, user["id"], meeting_id)
                 except HTTPException:
-                    with contextlib.suppress(Exception):
-                        await run_in_threadpool(s3.abort_multipart, settings.storage, key, s3_upload_id)
-                    raise
-                conn.execute(
-                    "INSERT INTO meetings(id, user_id, room, url, mac_path, status, created_at) "
-                    "VALUES (?,?,?,?,?, 'uploading', ?) ON CONFLICT(user_id, id) DO UPDATE SET "
-                    "room=excluded.room, url=excluded.url, mac_path=excluded.mac_path, status='uploading'",
-                    (meeting_id, user["id"], room, url, mac_path, now))
-                cur = conn.execute(
-                    "INSERT INTO uploads(user_id, meeting_id, key, s3_upload_id, size, part_size, updated_at) "
-                    "VALUES (?,?,?,?,?,?,?)", (user["id"], meeting_id, key, s3_upload_id, size, PART_SIZE, now))
-                row = conn.execute("SELECT * FROM meetings WHERE user_id=? AND id=?", (user["id"], meeting_id)).fetchone()
-                hooks.emit(conn, user["id"], "upload.started", _upload_data(row), now=now)
+                    refused = True
+                else:
+                    conn.execute(
+                        "INSERT INTO meetings(id, user_id, room, url, mac_path, status, created_at) "
+                        "VALUES (?,?,?,?,?, 'uploading', ?) ON CONFLICT(user_id, id) DO UPDATE SET "
+                        "room=excluded.room, url=excluded.url, mac_path=excluded.mac_path, status='uploading'",
+                        (meeting_id, user["id"], room, url, mac_path, now))
+                    cur = conn.execute(
+                        "INSERT INTO uploads(user_id, meeting_id, key, s3_upload_id, size, part_size, updated_at) "
+                        "VALUES (?,?,?,?,?,?,?)", (user["id"], meeting_id, key, s3_upload_id, size, PART_SIZE, now))
+                    row = conn.execute("SELECT * FROM meetings WHERE user_id=? AND id=?",
+                                       (user["id"], meeting_id)).fetchone()
+                    hooks.emit(conn, user["id"], "upload.started", _upload_data(row), now=now)
+            if refused:  # fora da transação: o S3 não roda com o bloqueio de escrita
+                with contextlib.suppress(Exception):
+                    await run_in_threadpool(s3.abort_multipart, settings.storage, key, s3_upload_id)
+                raise HTTPException(409, "reunião está sendo apagada")
             return {"upload_id": cur.lastrowid, "part_size": PART_SIZE, "status": "open", "parts": []}
     return {"upload_id": existing["id"], "part_size": existing["part_size"], "status": "open",
             "parts": _status_of(existing)}

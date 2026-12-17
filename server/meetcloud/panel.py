@@ -36,6 +36,7 @@ TOKEN_CHARS = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 MAX_HEADERS = 20
 MAX_HEADER_VALUE = 1000
 MAX_URL = 2000
+STALE_DELETE_S = 900
 MASK = "••••••••"
 
 
@@ -107,7 +108,7 @@ async def meeting_detail(request: Request, meeting_id: str, user=Depends(auth.cu
                  files=_available(conn, user["id"], meeting_id))
 
 
-def _delete_one(conn, s3, storage, user_id, meeting_id):
+def _delete_one(conn, s3, storage, user_id, meeting_id, now):
     """Apaga uma reunião (objetos e depois linhas), síncrono, numa conexão da thread atual.
 
     tx1 marca `deleting=1` (a API recusa novos envios e o worker não pega o job) e tira o job da fila;
@@ -119,9 +120,9 @@ def _delete_one(conn, s3, storage, user_id, meeting_id):
             return
         if meeting["status"] == "processing":
             raise Refused("A reunião está em processamento. Aguarde terminar para apagar.")
-        if meeting["deleting"]:
+        if _fresh_flag(meeting["deleting"], now):
             raise Refused("Esta reunião já está sendo apagada.")
-        conn.execute("UPDATE meetings SET deleting=1 WHERE user_id=? AND id=?", (user_id, meeting_id))
+        conn.execute("UPDATE meetings SET deleting=? WHERE user_id=? AND id=?", (now, user_id, meeting_id))
         job = conn.execute("SELECT attempts, next_at, error FROM jobs WHERE user_id=? AND meeting_id=? "
                            "AND status='queued' ORDER BY id LIMIT 1", (user_id, meeting_id)).fetchone()
         conn.execute("DELETE FROM jobs WHERE user_id=? AND meeting_id=? AND status='queued'", (user_id, meeting_id))
@@ -134,8 +135,12 @@ def _delete_one(conn, s3, storage, user_id, meeting_id):
             for key in sorted({upload["key"], links.derived_key(upload["key"], "audio"),
                                links.derived_key(upload["key"], "transcript")}):
                 _ignore_404(s3.delete_object, s3, storage, key)
-    except (s3.S3Error, OSError, http.client.HTTPException) as exc:
-        log.error("falha ao apagar objetos do bucket (%s)", type(exc).__name__)
+        with _tx(conn):
+            conn.execute("DELETE FROM jobs WHERE user_id=? AND meeting_id=?", (user_id, meeting_id))
+            conn.execute("DELETE FROM uploads WHERE user_id=? AND meeting_id=?", (user_id, meeting_id))
+            conn.execute("DELETE FROM meetings WHERE user_id=? AND id=?", (user_id, meeting_id))
+    except Exception as exc:  # qualquer falha: solta a marca e devolve o job (a remoção é idempotente)
+        log.error("falha ao apagar reunião (%s)", type(exc).__name__)
         with _tx(conn):
             if conn.execute("SELECT 1 FROM meetings WHERE user_id=? AND id=?", (user_id, meeting_id)).fetchone():
                 conn.execute("UPDATE meetings SET deleting=0 WHERE user_id=? AND id=?", (user_id, meeting_id))
@@ -143,25 +148,28 @@ def _delete_one(conn, s3, storage, user_id, meeting_id):
                                                     (user_id, meeting_id)).fetchone() is None:
                     conn.execute("INSERT INTO jobs(user_id, meeting_id, status, attempts, next_at, error, updated_at) "
                                  "VALUES (?,?, 'queued', ?,?,?,?)",
-                                 (user_id, meeting_id, job["attempts"], job["next_at"], job["error"], int(time.time())))
+                                 (user_id, meeting_id, job["attempts"], job["next_at"], job["error"], now))
         raise Refused("A remoção dos arquivos no armazenamento não foi concluída (alguns podem já ter sido "
                       "removidos). Tente de novo.", 502) from None
-    with _tx(conn):
-        conn.execute("DELETE FROM jobs WHERE user_id=? AND meeting_id=?", (user_id, meeting_id))
-        conn.execute("DELETE FROM uploads WHERE user_id=? AND meeting_id=?", (user_id, meeting_id))
-        conn.execute("DELETE FROM meetings WHERE user_id=? AND id=?", (user_id, meeting_id))
 
 
-def _delete_meetings_sync(conn_factory, s3, storage, user_id, meeting_ids):
+def _fresh_flag(deleting, now):
+    """A marca `deleting` guarda o instante em que foi posta; com 15 min ou mais está velha (queda no meio)."""
+    return bool(deleting) and now - deleting < STALE_DELETE_S
+
+
+def _delete_meetings_sync(conn_factory, s3, storage, user_id, meeting_ids, now):
     conn = conn_factory()
     try:
         for meeting_id in meeting_ids:  # confere todas antes de apagar qualquer uma
-            row = conn.execute("SELECT status FROM meetings WHERE user_id=? AND id=?",
+            row = conn.execute("SELECT status, deleting FROM meetings WHERE user_id=? AND id=?",
                                (user_id, meeting_id)).fetchone()
             if row is not None and row["status"] == "processing":
                 raise Refused("A reunião está em processamento. Aguarde terminar para apagar.")
+            if row is not None and _fresh_flag(row["deleting"], now):
+                raise Refused("Uma das reuniões já está sendo apagada.")
         for meeting_id in meeting_ids:  # uma transação curta por reunião
-            _delete_one(conn, s3, storage, user_id, meeting_id)
+            _delete_one(conn, s3, storage, user_id, meeting_id, now)
     finally:
         conn.close()
 
@@ -170,7 +178,7 @@ async def _delete_meetings(request, user_id, meeting_ids):
     """Tudo (banco e S3) numa única thread, com conexão própria: o laço de eventos nunca espera o S3."""
     app = request.app
     await run_in_threadpool(_delete_meetings_sync, app.state.conn_factory, app.state.s3,
-                            app.state.settings.storage, user_id, meeting_ids)
+                            app.state.settings.storage, user_id, meeting_ids, auth.now_of(request))
 
 
 def _ignore_404(func, s3, *args):

@@ -468,7 +468,7 @@ def test_start_upload_refused_while_meeting_is_being_deleted(client, conn, outbo
     headers = api_key(conn, a)
     before = dict(fake_s3.multiparts)
     with PausedDelete(client, ca, fake_s3):
-        assert conn.execute("SELECT deleting FROM meetings").fetchone()[0] == 1
+        assert conn.execute("SELECT deleting FROM meetings").fetchone()[0] > 0
         api = TestClient(client.app)
         resp = api.post("/api/uploads", headers=headers, json={
             "filename": "video.mov", "size": 11, "mac_path": "", "meeting": {"id": "m1"}})
@@ -486,7 +486,7 @@ def test_complete_and_put_part_refused_while_meeting_is_being_deleted(client, co
     with PausedDelete(client, ca, fake_s3):
         api = TestClient(client.app)
         assert api.post(f"/api/uploads/{uid}/complete", headers=headers).status_code == 409
-        assert api.put(f"/api/uploads/{uid}/parts/1", headers=headers, content=b"0123456789").status_code in (404, 409)
+        assert api.put(f"/api/uploads/{uid}/parts/1", headers=headers, content=b"0123456789").status_code == 409
         assert conn.execute("SELECT count(*) FROM jobs").fetchone()[0] == 0
     assert conn.execute("SELECT count(*) FROM meetings").fetchone()[0] == 0
 
@@ -552,3 +552,90 @@ def test_storage_failure_restores_job_and_clears_deleting(client, conn, outbox_m
     fake_s3.delete_object = original
     assert post(ca, "/reunioes/m1/apagar", page="/reunioes/m1").status_code == 303
     assert conn.execute("SELECT count(*) FROM meetings").fetchone()[0] == 0
+
+
+# ---------- flag com carimbo de tempo, rodada 3 ----------
+
+NOW = 1_800_000_000
+
+
+def test_stale_deleting_flag_is_taken_over(client, conn, outbox_mail, fake_s3, clock):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    add_meeting(conn, a, "m1", fake_s3=fake_s3)
+    conn.execute("UPDATE meetings SET deleting=?", (int(clock.now) - 900,))
+    assert post(ca, "/reunioes/m1/apagar", page="/reunioes/m1").status_code == 303
+    assert conn.execute("SELECT count(*) FROM meetings").fetchone()[0] == 0 and fake_s3.objects == {}
+
+
+def test_fresh_deleting_flag_refuses(client, conn, outbox_mail, fake_s3, clock):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    add_meeting(conn, a, "m1", fake_s3=fake_s3)
+    conn.execute("UPDATE meetings SET deleting=?", (int(clock.now) - 899,))
+    resp = post(ca, "/reunioes/m1/apagar", page="/reunioes/m1")
+    assert resp.status_code == 409 and "sendo apagada" in resp.text
+    assert len(fake_s3.objects) == 3
+
+
+def test_unexpected_error_clears_flag_and_restores_job(client, conn, outbox_mail, fake_s3):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    add_meeting(conn, a, "m1", fake_s3=fake_s3, status="queued")
+    conn.execute("UPDATE jobs SET attempts=1, next_at=77, error='e'")
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("inesperado")
+    fake_s3.delete_object = boom
+    assert post(ca, "/reunioes/m1/apagar", page="/reunioes/m1").status_code == 502
+    assert conn.execute("SELECT deleting FROM meetings").fetchone()[0] == 0
+    job = conn.execute("SELECT * FROM jobs").fetchone()
+    assert (job["attempts"], job["next_at"], job["error"]) == (1, 77, "e")
+
+
+def test_user_data_delete_prechecks_fresh_flag(client, conn, outbox_mail, fake_s3, clock):
+    o, co = as_user(client, conn, outbox_mail, "dono@example.com", owner=True)
+    b = add_user(conn, "b@example.com")
+    add_meeting(conn, b, "m1", fake_s3=fake_s3)
+    add_meeting(conn, b, "m2", fake_s3=fake_s3)
+    conn.execute("UPDATE meetings SET deleting=? WHERE id='m2'", (int(clock.now),))
+    resp = post(co, f"/dono/usuarios/{b}/apagar-dados", page="/dono")
+    assert resp.status_code == 409
+    assert conn.execute("SELECT count(*) FROM meetings WHERE user_id=?", (b,)).fetchone()[0] == 2
+    assert len(fake_s3.objects) == 6
+
+
+def test_start_upload_flag_set_during_create_aborts_multipart(client, conn, outbox_mail, fake_s3, settings):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    add_meeting(conn, a, "m1", status="uploading", upload_status="open")
+    headers = api_key(conn, a)
+    original = fake_s3.create_multipart
+
+    def create_then_flag(*args, **kwargs):
+        upload_id = original(*args, **kwargs)
+        other = db.connect(settings.DB_PATH)
+        other.execute("UPDATE meetings SET deleting=?", (NOW,))
+        other.close()
+        return upload_id
+    fake_s3.create_multipart = create_then_flag
+    resp = TestClient(client.app).post("/api/uploads", headers=headers, json={
+        "filename": "video.mov", "size": 11, "mac_path": "", "meeting": {"id": "m1"}})
+    assert resp.status_code == 409
+    assert fake_s3.multiparts == {}
+    assert conn.execute("SELECT count(*) FROM uploads").fetchone()[0] == 1
+
+
+def test_put_part_flag_set_during_upload_records_nothing(client, conn, outbox_mail, fake_s3, settings):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    add_meeting(conn, a, "m1", status="uploading", upload_status="open")
+    fake_s3.multiparts["up-open"] = {"key": f"u/{a}/m1/video.mov", "parts": {}}
+    uid = conn.execute("SELECT id FROM uploads").fetchone()[0]
+    original = fake_s3.upload_part
+
+    def upload_then_flag(*args, **kwargs):
+        etag = original(*args, **kwargs)
+        other = db.connect(settings.DB_PATH)
+        other.execute("UPDATE meetings SET deleting=?", (NOW,))
+        other.close()
+        return etag
+    fake_s3.upload_part = upload_then_flag
+    resp = TestClient(client.app).put(f"/api/uploads/{uid}/parts/1", headers=api_key(conn, a), content=b"0123456789")
+    assert resp.status_code == 409
+    assert conn.execute("SELECT parts_json FROM uploads").fetchone()[0] == "{}"
