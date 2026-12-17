@@ -76,10 +76,8 @@ Anti-objetivos
 - Eventos de reunião e gravação (`meeting.*`, `recording.*`) passam a ser enviados ao serviço (que os
   repassa aos webhooks do usuário) em vez de disparados localmente.
 - Ao fim da gravação o ajudante **envia o vídeo em partes** (abaixo), em processo destacado, com o
-  `meeting` junto. Notificação no Mac ao concluir o envio e quando a transcrição fica pronta? Call do Claude:
-  só notifica **falha de envio** e **transcrição pronta** (esta última consultando o status ao fim do envio
-  não é possível sem polling; o serviço responde no fim do envio e a notificação de "pronta" chega só se o
-  Mac ainda estiver esperando — ver "Deixado ao construtor").
+  `meeting` junto. Notificações no Mac (call do Claude): **falha de envio** sempre; **transcrição pronta**
+  só se der para saber sem processo residente novo (ver "Deixado ao construtor").
 - O arquivo local nunca é apagado. Envio interrompido (Mac dormiu, rede caiu) **retoma** de onde parou na
   próxima tentativa; o ajudante tenta de novo ao iniciar e periodicamente.
 
