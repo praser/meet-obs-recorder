@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test \"extension/test/**/*.test.mjs\""
+    "test": "node --test \"extension/test/**/*.test.mjs\"",
+    "test:all": "npm test && python3 -m unittest discover -s host && zsh tests/install.test.sh"
   }
 }
