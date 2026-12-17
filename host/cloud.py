@@ -24,11 +24,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
-CONFIG_PATH = Path(os.environ.get("MEET_CLOUD_CONFIG") or Path.home() / ".config/meet-obs-recorder/cloud.env")
-SUPPORT_DIR = Path.home() / "Library/Application Support/meet-obs-recorder"
-OUTBOX_DIR = SUPPORT_DIR / "outbox"
-STATE_DIR = SUPPORT_DIR / "state"
-LOG_PATH = Path.home() / "Library/Logs/meet-obs-recorder/cloud.log"
+OUTBOX_LOCK_TIMEOUT = 60
 RETRY_DELAYS = [5, 15, 60, 300]  # 5 attempts in total
 POLL_INTERVAL = 30
 POLL_MAX_SECONDS = 3 * 3600
@@ -47,6 +43,14 @@ class UploadFailed(Exception):
     pass
 
 
+class LocalFileError(Exception):
+    """The video itself is missing, unreadable or changed: no point in network backoff."""
+
+
+class _KeyRefused(Exception):
+    pass
+
+
 class _Transient(Exception):
     """Gave up on this attempt; state is kept for the next flush."""
 
@@ -57,10 +61,39 @@ class _Permanent(Exception):
         self.notify = notify
 
 
+# Paths are resolved at call time (never at import) so tests can point HOME at a temp dir.
+def config_path():
+    return Path(os.environ.get("MEET_CLOUD_CONFIG") or Path.home() / ".config/meet-obs-recorder/cloud.env")
+
+
+def _support_dir():
+    return Path.home() / "Library/Application Support/meet-obs-recorder"
+
+
+def outbox_dir():
+    return _support_dir() / "outbox"
+
+
+def state_dir():
+    return _support_dir() / "state"
+
+
+def log_path():
+    return Path.home() / "Library/Logs/meet-obs-recorder/cloud.log"
+
+
+def _config_mtime():
+    try:
+        return config_path().stat().st_mtime
+    except OSError:
+        return 0
+
+
 def log_line(message):
-    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(LOG_PATH, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    os.chmod(LOG_PATH, 0o600)
+    path = log_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    os.chmod(path, 0o600)
     with os.fdopen(fd, "a") as f:
         f.write(f"{datetime.now().astimezone().isoformat(timespec='seconds')} {message}\n")
 
@@ -90,7 +123,7 @@ def _check_url(url):
 
 def load_config(path=None):
     """None if cloud.env is absent. Raises ConfigError (never quoting the key) if it is unsafe or invalid."""
-    path = Path(path or CONFIG_PATH)
+    path = Path(path or config_path())
     if not path.exists():
         return None
     if path.stat().st_mode & 0o077:
@@ -125,12 +158,19 @@ class PartReader:
 
     def chunks(self):
         remaining = self.length
-        with open(self.path, "rb") as f:
+        try:
+            f = open(self.path, "rb")
+        except OSError:
+            raise LocalFileError("não foi possível abrir o arquivo") from None
+        with f:
             f.seek(self.offset)
             while remaining > 0:
-                data = f.read(min(self.chunk, remaining))
+                try:
+                    data = f.read(min(self.chunk, remaining))
+                except OSError:
+                    raise LocalFileError("falha ao ler o arquivo") from None
                 if not data:
-                    raise OSError("arquivo mudou durante o envio")
+                    raise LocalFileError("arquivo mudou durante o envio")
                 remaining -= len(data)
                 yield data
 
@@ -254,7 +294,7 @@ def _check_status(status, data, *, what):
     if status == 409:  # meeting being deleted (or upload no longer open): not worth retrying
         raise _Permanent(f"{what}: servidor recusou (409)", notify=False)
     if status in (401, 403):
-        raise _Transient(f"{what}: HTTP {status}")
+        raise _KeyRefused(f"{what}: HTTP {status}")
     raise _Permanent(f"{what}: HTTP {status}")
 
 
@@ -277,10 +317,13 @@ def poll_result(upload_id, name, http, *, sleep, notify, log, interval=POLL_INTE
     log(f"acompanhamento de {name} encerrado após {max_seconds // 3600} h")
 
 
-def upload(video, meeting, cfg, *, http, state_dir, sleep, notify, part_size=None, log=log_line,
-           poll=True, delays=RETRY_DELAYS):
+def upload(video, meeting, cfg, *, http, state_dir, sleep, notify, part_size=None, log=None,
+           poll=True, delays=RETRY_DELAYS, config_mtime=None):
     """Opens (idempotent), sends only the missing parts, completes. Returns the upload id, or None if another
     process is already working on this file. Never touches or deletes the video."""
+    log = log or log_line
+    if config_mtime is None:
+        config_mtime = _config_mtime()
     video = Path(video)
     name = video.name
     state_dir = Path(state_dir)
@@ -291,12 +334,21 @@ def upload(video, meeting, cfg, *, http, state_dir, sleep, notify, part_size=Non
             log(f"envio de {name} já em andamento")
             return None
         try:
-            upload_id = _upload_locked(video, name, meeting, http, state_path, sleep, part_size, log, delays)
+            upload_id = _upload_locked(video, name, meeting, http, state_path, sleep, part_size, log, delays,
+                                     config_mtime)
         except _Permanent as error:
             state_path.unlink(missing_ok=True)
             log(f"envio de {name} abandonado: {error}")
             if error.notify:
                 notify(f"Falha no envio: {name}")
+            raise UploadFailed(str(error)) from None
+        except _KeyRefused as error:
+            log(f"chave recusada pelo servidor ({error}); envio de {name} fica pendente até o cloud.env mudar")
+            notify(f"Falha no envio: {name}")
+            raise UploadFailed(str(error)) from None
+        except LocalFileError as error:
+            log(f"envio de {name} interrompido: {error}")
+            notify(f"Falha no envio: {name}")
             raise UploadFailed(str(error)) from None
         except _Transient as error:
             log(f"envio de {name} pausado ({error}); será retomado")
@@ -307,7 +359,24 @@ def upload(video, meeting, cfg, *, http, state_dir, sleep, notify, part_size=Non
     return upload_id
 
 
-def _upload_locked(video, name, meeting, http, state_path, sleep, part_size_override, log, delays):
+def _upload_locked(video, name, meeting, http, state_path, sleep, part_size_override, log, delays, config_mtime):
+    state = None
+    try:
+        return _upload_steps(video, name, meeting, http, state_path, sleep, part_size_override, log, delays)
+    except _KeyRefused:
+        # Never lose a recording: keep (or create) the state, remembering which cloud.env was refused.
+        state = _read_json(state_path) or {"path": str(video), "meeting": meeting, "status": "uploading",
+                                           "parts_done": []}
+        try:
+            state["size"] = video.stat().st_size
+        except OSError:
+            pass
+        state["refused_mtime"] = config_mtime
+        _write_json(state_path, state)
+        raise
+
+
+def _upload_steps(video, name, meeting, http, state_path, sleep, part_size_override, log, delays):
     try:
         size = video.stat().st_size
     except OSError:
@@ -317,6 +386,7 @@ def _upload_locked(video, name, meeting, http, state_path, sleep, part_size_over
     state = _read_json(state_path)
     if state is None or state.get("size") != size or state.get("status") == "complete":
         state = {"path": str(video), "meeting": meeting, "size": size, "status": "uploading", "parts_done": []}
+    state.pop("refused_mtime", None)
     req = lambda method, path, body=None: _request(http, method, path, body, sleep=sleep, log=log, delays=delays)  # noqa: E731
 
     body = {"meeting": {**meeting, "mac_path": str(video)}, "filename": video.name, "size": size,
@@ -327,6 +397,7 @@ def _upload_locked(video, name, meeting, http, state_path, sleep, part_size_over
     part_size = part_size_override or data["part_size"]
     done = set(data.get("parts", data.get("parts_done", [])))
     state.update(upload_id=upload_id, part_size=part_size, parts_done=sorted(done), meeting=meeting)
+    _write_json(state_path, state)
 
     if data.get("status") != "complete":
         total = _total_parts(size, part_size)
@@ -360,13 +431,49 @@ def _iso(now):
     return now.isoformat(timespec="seconds")
 
 
-def _drain_outbox(http, outbox_dir, now, log):
-    """Sends queued events in order, oldest first; stops at the first retryable failure. True if emptied."""
+@contextlib.contextmanager
+def _blocking_lock(path, timeout):
+    """Exclusive flock, waiting up to `timeout` seconds; yields False if it could not be taken."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    yield False
+                    return
+                time.sleep(0.05)
+        yield True
+    finally:
+        os.close(fd)
+
+
+def _drain_outbox(http, outbox_dir, now, log, lock_timeout=None):
+    """Sends queued events in order, oldest first, under the outbox lock (one drain at a time);
+    stops at the first retryable failure. True if emptied."""
     outbox_dir = Path(outbox_dir)
     if not outbox_dir.is_dir():
         return True
+    with _blocking_lock(outbox_dir / ".lock", OUTBOX_LOCK_TIMEOUT if lock_timeout is None else lock_timeout) as got:
+        if not got:
+            return False
+        return _drain_locked(http, outbox_dir, now, log)
+
+
+def _drain_locked(http, outbox_dir, now, log):
     for path in sorted(outbox_dir.glob("*.json")):
-        item = _read_json(path)
+        try:
+            item = json.loads(path.read_text())
+            if not isinstance(item, dict):
+                item = None
+        except FileNotFoundError:
+            continue  # already sent by someone else
+        except (OSError, ValueError):
+            item = None
         try:
             queued = datetime.fromisoformat(item["timestamp"])
             if queued.tzinfo is None:
@@ -395,17 +502,22 @@ def _drain_outbox(http, outbox_dir, now, log):
     return True
 
 
-def send_event(event, data, cfg, *, http, outbox_dir, now=None, log=log_line):
+def send_event(event, data, cfg, *, http, outbox_dir, now=None, log=None):
     """Queues the event atomically on disk, then sends the queue in order; a failure stays queued."""
+    log = log or log_line
     now = now or datetime.now().astimezone()
     name = f"{time.time_ns():020d}-{uuid.uuid4().hex[:8]}.json"
     _write_json(Path(outbox_dir) / name, {"event": event, "data": data, "timestamp": _iso(now)})
     return _drain_outbox(http, outbox_dir, now, log)
 
 
-def flush(cfg, *, http, outbox_dir, state_dir, now=None, sleep=time.sleep, notify=notify_mac, log=log_line):
+def flush(cfg, *, http, outbox_dir, state_dir, now=None, sleep=time.sleep, notify=notify_mac, log=None,
+          config_mtime=None):
     """Resends the outbox and resumes pending uploads. One flush at a time; False if another is running."""
+    log = log or log_line
     now = now or datetime.now().astimezone()
+    if config_mtime is None:
+        config_mtime = _config_mtime()
     state_dir = Path(state_dir)
     finished = []
     with _lock(state_dir / "flush.lock") as got:
@@ -425,6 +537,8 @@ def flush(cfg, *, http, outbox_dir, state_dir, now=None, sleep=time.sleep, notif
                 if now.timestamp() - path.stat().st_mtime > OUTBOX_MAX_AGE.total_seconds():
                     path.unlink(missing_ok=True)
                 continue
+            if state.get("refused_mtime") is not None and state["refused_mtime"] == config_mtime:
+                continue  # key was refused; wait for cloud.env to change
             video = Path(state.get("path", ""))
             if not video.is_file():
                 log(f"envio pendente descartado, arquivo sumiu: {video.name}")
@@ -432,7 +546,8 @@ def flush(cfg, *, http, outbox_dir, state_dir, now=None, sleep=time.sleep, notif
                 continue
             try:
                 upload_id = upload(video, state.get("meeting") or {}, cfg, http=http, state_dir=state_dir,
-                                   sleep=sleep, notify=quiet, log=log, poll=False, delays=[])
+                                   sleep=sleep, notify=quiet, log=log, poll=False, delays=[],
+                                   config_mtime=config_mtime)
             except UploadFailed:
                 continue
             if upload_id is not None:
@@ -478,12 +593,12 @@ def main(argv):
             if not meeting:
                 import pipeline
                 meeting = pipeline.meeting_from_filename(video) or {"id": Path(video).stem, "room": ""}
-            upload(video, meeting, cfg, http=http, state_dir=STATE_DIR, sleep=time.sleep, notify=notify_mac)
+            upload(video, meeting, cfg, http=http, state_dir=state_dir(), sleep=time.sleep, notify=notify_mac)
         elif kind == "event":
             raw = sys.stdin.read()
-            send_event(argv[2], json.loads(raw) if raw.strip() else {}, cfg, http=http, outbox_dir=OUTBOX_DIR)
+            send_event(argv[2], json.loads(raw) if raw.strip() else {}, cfg, http=http, outbox_dir=outbox_dir())
         else:
-            flush(cfg, http=http, outbox_dir=OUTBOX_DIR, state_dir=STATE_DIR)
+            flush(cfg, http=http, outbox_dir=outbox_dir(), state_dir=state_dir())
     except UploadFailed:
         return 1
     except (IndexError, ValueError):

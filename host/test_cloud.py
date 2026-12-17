@@ -5,7 +5,9 @@ import os
 import stat
 import tempfile
 import threading
+import time
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -33,12 +35,15 @@ class FakeApi:
         self.fail_all = False
         self.events_status = 200
         self.deleting = False
+        self.auth_status = None
         self.complete_missing_once = None
 
     def __call__(self, method, path, headers=None, body=None):
         self.calls.append((method, path))
         if self.fail_all:
             raise OSError("rede fora")
+        if self.auth_status:
+            return self.auth_status, {}
         if method == "POST" and path == "/api/uploads":
             if self.deleting:
                 return 409, {"error": "reunião está sendo apagada"}
@@ -76,6 +81,13 @@ class CloudTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name)
+        # Nothing in this suite may touch the real home (cloud.env, outbox, state, logs).
+        self.home = self.dir / "home"
+        self.home.mkdir()
+        env = mock.patch.dict(os.environ, {"HOME": str(self.home)})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("MEET_CLOUD_CONFIG", None)
         self.state = self.dir / "state"
         self.outbox = self.dir / "outbox"
         self.logs = []
@@ -281,6 +293,127 @@ class CloudTest(unittest.TestCase):
         self.assertTrue(c.flush(self.cfg, http=api, outbox_dir=self.outbox, state_dir=self.state, now=NOW,
                                 sleep=self.sleeps.append, notify=self.notes.append, log=self.logs.append))
         self.assertEqual(len(api.events), 1)
+
+
+    # ---- hermetic ----
+    def test_default_paths_follow_home_at_call_time(self):
+        support = self.home / "Library/Application Support/meet-obs-recorder"
+        self.assertEqual(c.config_path(), self.home / ".config/meet-obs-recorder/cloud.env")
+        self.assertEqual(c.outbox_dir(), support / "outbox")
+        self.assertEqual(c.state_dir(), support / "state")
+        self.assertEqual(c.log_path(), self.home / "Library/Logs/meet-obs-recorder/cloud.log")
+        other = self.dir / "other"
+        other.mkdir()
+        with mock.patch.dict(os.environ, {"HOME": str(other)}):
+            self.assertEqual(c.config_path(), other / ".config/meet-obs-recorder/cloud.env")
+
+    def test_default_load_config_reads_home_not_real_home(self):
+        self.assertIsNone(c.load_config())
+        cfg_dir = self.home / ".config/meet-obs-recorder"
+        cfg_dir.mkdir(parents=True)
+        env = cfg_dir / "cloud.env"
+        env.write_text(f"MEET_CLOUD_URL=https://x.example\nMEET_CLOUD_KEY={KEY}\n")
+        os.chmod(env, 0o600)
+        self.assertEqual(c.load_config()["url"], "https://x.example")
+
+    # ---- outbox lock ----
+    def test_concurrent_drains_send_each_item_once_in_order(self):
+        api = FakeApi()
+        api.fail_all = True
+        for i in range(4):
+            self.send(api, f"meeting.{i}", now=NOW + timedelta(seconds=i))
+        api.fail_all = False
+        slow = api.__call__
+
+        def http(method, path, headers=None, body=None):
+            time.sleep(0.02)
+            return slow(method, path, headers, body)
+        errors = []
+
+        def run():
+            try:
+                c.flush(self.cfg, http=http, outbox_dir=self.outbox, state_dir=self.state, now=NOW,
+                        sleep=lambda s: None, notify=lambda m: None, log=self.logs.append)
+                c.send_event("recording.started", {}, self.cfg, http=http, outbox_dir=self.outbox,
+                             now=NOW + timedelta(minutes=1), log=self.logs.append)
+            except Exception as e:  # pragma: no cover
+                errors.append(e)
+        threads = [threading.Thread(target=run) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        names = [e["event"] for e in api.events]
+        self.assertEqual(names[:4], [f"meeting.{i}" for i in range(4)])
+        self.assertEqual(names.count("recording.started"), 2)
+        self.assertEqual(len(names), 6)
+        self.assertFalse(any("ilegível" in line for line in self.logs))
+
+    def test_vanished_item_is_not_logged_as_unreadable(self):
+        api = FakeApi()
+        api.fail_all = True
+        self.send(api)
+        api.fail_all = False
+        real_glob = Path.glob
+
+        def glob_then_vanish(self_, pattern):
+            found = list(real_glob(self_, pattern))
+            for f in found:
+                f.unlink()
+            return found
+        with mock.patch.object(Path, "glob", glob_then_vanish):
+            c.flush(self.cfg, http=api, outbox_dir=self.outbox, state_dir=self.state, now=NOW,
+                    sleep=lambda s: None, notify=lambda m: None, log=self.logs.append)
+        self.assertEqual(api.events, [])
+        self.assertFalse(any("ilegível" in line for line in self.logs))
+
+    # ---- refused key ----
+    def flush(self, api, mtime):
+        return c.flush(self.cfg, http=api, outbox_dir=self.outbox, state_dir=self.state, now=NOW,
+                       sleep=self.sleeps.append, notify=self.notes.append, log=self.logs.append,
+                       config_mtime=mtime)
+
+    def test_refused_key_keeps_state_and_flush_skips_until_cloud_env_changes(self):
+        api = FakeApi()
+        api.auth_status = 401
+        with self.assertRaises(c.UploadFailed):
+            self.upload(api, config_mtime=100)
+        self.assertEqual(self.sleeps, [])
+        self.assertEqual(len([n for n in self.notes if n.startswith("Falha no envio")]), 1)
+        self.assertEqual(len([m for m in self.logs if "chave recusada" in m]), 1)
+        states = list(self.state.glob("*.json"))
+        self.assertEqual(len(states), 1)
+        self.assertEqual(json.loads(states[0].read_text())["refused_mtime"], 100)
+        api.calls.clear()
+        self.flush(api, 100)
+        self.assertEqual([m for m in api.calls if m[1].startswith("/api/uploads")], [])
+        self.assertEqual(len([m for m in self.logs if "chave recusada" in m]), 1)
+        api.auth_status = None
+        self.flush(api, 200)
+        self.assertEqual(self.assembled(api), self.content)
+
+    # ---- local file errors ----
+    def test_local_file_errors_are_permanent_for_the_attempt(self):
+        for breaker in (lambda v: v.write_bytes(b"x"), lambda v: v.unlink()):
+            self.video.write_bytes(self.content)
+            self.sleeps.clear()
+            self.notes.clear()
+            shutil_state = list(self.state.glob("*")) if self.state.exists() else []
+            for f in shutil_state:
+                f.unlink()
+            api = FakeApi()
+            base = api.__call__
+
+            def http(method, path, headers=None, body=None, base=base, breaker=breaker):
+                if method == "PUT":
+                    breaker(self.video)
+                return base(method, path, headers, body)
+            with self.assertRaises(c.UploadFailed):
+                self.upload_http(http, api)
+            self.assertEqual(self.sleeps, [])
+            self.assertEqual(self.notes, [f"Falha no envio: {self.video.name}"])
+        self.assertTrue(list(self.state.glob("*.json")))  # kept: the file may come back
 
     # ---- config ----
     def write_env(self, text, mode=0o600):

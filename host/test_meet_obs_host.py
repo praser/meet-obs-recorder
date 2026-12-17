@@ -2,8 +2,10 @@ import io
 import json
 import subprocess
 import tempfile
+import os
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import meet_obs_host as h
 
@@ -24,6 +26,17 @@ class HostTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name)
         self.config = self.dir / "config.json"
+        # Hermetic: HOME is a temp dir and anything that would reach the real cloud service fails loudly.
+        self.home = self.dir / "home"
+        self.home.mkdir()
+        for patcher in (
+            mock.patch.dict(os.environ, {"HOME": str(self.home)}),
+            mock.patch.object(h.cloud, "spawn", side_effect=AssertionError("cloud.spawn real chamado")),
+            mock.patch.object(h.cloud, "log_line", side_effect=AssertionError("cloud.log_line real chamado")),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        os.environ.pop("MEET_CLOUD_CONFIG", None)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -174,7 +187,7 @@ class HostTest(unittest.TestCase):
         ])
         self.assertNotIn("mk_secret", json.dumps(cloud_calls))
         self.assertEqual([m for m in logs if "cloud.env presente" in m],
-                         ["cloud.env presente: webhooks.json e stt.env locais ignorados"] * 3)
+                         ["cloud.env presente: webhooks.json e stt.env locais ignorados"])
 
     def test_cloud_post_process_missing_file(self):
         resp = h.handle({"cmd": "post-process", "path": str(self.dir / "nope.mov")}, config_path=self.config,
@@ -202,6 +215,19 @@ class HostTest(unittest.TestCase):
         self.assertEqual(emits, [("meeting.started", {"x": 1})])
         self.assertEqual(popen_calls, [[str(Path(h.__file__).resolve().parents[1] / "transcribe.sh"), str(video)]])
         self.assertEqual(spawn_calls, [])
+
+    def test_real_looking_cloud_env_outside_temp_home_is_never_read(self):
+        real = self.dir / "realhome/.config/meet-obs-recorder"
+        real.mkdir(parents=True)
+        env = real / "cloud.env"
+        env.write_text("MEET_CLOUD_URL=https://prod.example\nMEET_CLOUD_KEY=mk_prod\n")
+        os.chmod(env, 0o600)
+        self.assertEqual(h.cloud.config_path(), self.home / ".config/meet-obs-recorder/cloud.env")
+        emits = []
+        resp = h.handle({"cmd": "emit", "event": "meeting.started", "data": {}}, config_path=self.config,
+                        spawn_emit=lambda e, d: emits.append(e))  # defaults: load_cloud, spawn_cloud, log
+        self.assertEqual(resp, {"ok": True})
+        self.assertEqual(emits, ["meeting.started"])  # no cloud routing, no real spawn
 
     def test_unknown_command(self):
         resp = h.handle({"cmd": "format-disk"}, config_path=self.config)

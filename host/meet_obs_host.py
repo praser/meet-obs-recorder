@@ -87,14 +87,17 @@ def _cloud_post_process(path, meeting, spawn_cloud):
 
 
 def handle(msg, *, config_path=CONFIG_PATH, run=subprocess.run, popen=subprocess.Popen,
-           spawn_emit=webhooks.spawn_emit, load_cloud=cloud.load_config, spawn_cloud=cloud.spawn,
-           log=cloud.log_line):
+           spawn_emit=webhooks.spawn_emit, load_cloud=None, spawn_cloud=None, log=None):
+    # Resolved at call time (not bound as defaults) so tests can patch the module attributes.
+    load_cloud = load_cloud or cloud.load_config
+    spawn_cloud = spawn_cloud or cloud.spawn
+    log = log or cloud.log_line
     try:
         cmd = msg.get("cmd")
         cloud_cfg = None
         if cmd in ("emit", "post-process", "cloud-flush"):
             cloud_cfg = load_cloud()
-            if cloud_cfg:
+            if cloud_cfg and cmd == "post-process":  # once per recording, not on every emit/flush
                 log("cloud.env presente: webhooks.json e stt.env locais ignorados")
         if cmd == "get-config":
             return _get_config(config_path)
