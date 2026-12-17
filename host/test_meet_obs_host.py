@@ -1,0 +1,106 @@
+import io
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+import meet_obs_host as h
+
+
+def fake_run(code=0):
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, code)
+
+    run.calls = calls
+    return run
+
+
+class HostTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.config = self.dir / "config.json"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write_config(self, **values):
+        base = {"server_enabled": True, "server_port": 4455, "server_password": "secret", "auth_required": True}
+        base.update(values)
+        self.config.write_text(json.dumps(base))
+
+    def test_roundtrip_framing(self):
+        buf = io.BytesIO()
+        h.write_message(buf, {"cmd": "x", "texto": "reunião"})
+        buf.seek(0)
+        self.assertEqual(h.read_message(buf), {"cmd": "x", "texto": "reunião"})
+        self.assertIsNone(h.read_message(buf))
+
+    def test_get_config(self):
+        self.write_config()
+        resp = h.handle({"cmd": "get-config"}, config_path=self.config)
+        self.assertEqual(resp, {"ok": True, "port": 4455, "password": "secret", "enabled": True})
+
+    def test_get_config_no_auth(self):
+        self.write_config(auth_required=False)
+        resp = h.handle({"cmd": "get-config"}, config_path=self.config)
+        self.assertEqual(resp["password"], "")
+
+    def test_is_obs_running(self):
+        self.assertEqual(h.handle({"cmd": "is-obs-running"}, config_path=self.config, run=fake_run(0)), {"ok": True, "running": True})
+        self.assertEqual(h.handle({"cmd": "is-obs-running"}, config_path=self.config, run=fake_run(1)), {"ok": True, "running": False})
+
+    def test_launch_obs_command(self):
+        run = fake_run()
+        self.assertEqual(h.handle({"cmd": "launch-obs"}, config_path=self.config, run=run), {"ok": True})
+        self.assertEqual(run.calls, [["open", "-g", "-a", "OBS", "--args", "--minimize-to-tray", "--disable-shutdown-check"]])
+
+    def test_quit_obs_command(self):
+        run = fake_run()
+        self.assertEqual(h.handle({"cmd": "quit-obs"}, config_path=self.config, run=run), {"ok": True})
+        self.assertEqual(run.calls, [["osascript", "-e", 'quit app "OBS"']])
+
+    def test_rename(self):
+        src = self.dir / "2026-12-17_14-03-22.mkv"
+        src.write_text("video")
+        resp = h.handle({"cmd": "rename", "path": str(src), "base": "2026-12-17 14-03 Meet abc-defg-hij"}, config_path=self.config)
+        target = self.dir / "2026-12-17 14-03 Meet abc-defg-hij.mkv"
+        self.assertEqual(resp, {"ok": True, "path": str(target)})
+        self.assertEqual(target.read_text(), "video")
+        self.assertFalse(src.exists())
+
+    def test_rename_collision(self):
+        base = "2026-12-17 14-03 Meet abc-defg-hij"
+        (self.dir / f"{base}.mkv").write_text("first")
+        src = self.dir / "a.mkv"
+        src.write_text("second")
+        resp = h.handle({"cmd": "rename", "path": str(src), "base": base}, config_path=self.config)
+        self.assertEqual(resp["path"], str(self.dir / f"{base} (2).mkv"))
+        src2 = self.dir / "b.mkv"
+        src2.write_text("third")
+        resp = h.handle({"cmd": "rename", "path": str(src2), "base": base}, config_path=self.config)
+        self.assertEqual(resp["path"], str(self.dir / f"{base} (3).mkv"))
+        self.assertEqual((self.dir / f"{base}.mkv").read_text(), "first")
+
+    def test_rename_missing_source(self):
+        resp = h.handle({"cmd": "rename", "path": str(self.dir / "nope.mkv"), "base": "x"}, config_path=self.config)
+        self.assertFalse(resp["ok"])
+
+    def test_rename_rejects_path_separator_in_base(self):
+        src = self.dir / "a.mkv"
+        src.write_text("v")
+        resp = h.handle({"cmd": "rename", "path": str(src), "base": "../evil"}, config_path=self.config)
+        self.assertFalse(resp["ok"])
+        self.assertTrue(src.exists())
+
+    def test_unknown_command(self):
+        resp = h.handle({"cmd": "format-disk"}, config_path=self.config)
+        self.assertFalse(resp["ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()
