@@ -119,7 +119,12 @@ export function createRecorder({
           if (!(await obs.call('GetRecordStatus')).outputActive) break;
           await sleep(RETRY_DELAY_MS);
         }
-        await host.rename(outputPath, formatRecordingName(new Date(startedAt), room));
+        const renamed = await host.rename(outputPath, formatRecordingName(new Date(startedAt), room));
+        try {
+          await host.postProcess(renamed.path);
+        } catch (error) {
+          notify(`Falha ao iniciar a transcrição: ${error.message}`);
+        }
         if (launchedByUs) {
           obs.disconnect();
           await host.quitObs();

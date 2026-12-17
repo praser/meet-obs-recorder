@@ -9,9 +9,24 @@ Grava automaticamente no OBS toda chamada do Google Meet feita no Google Chrome 
 - Se você já estiver gravando manualmente, não mexe em nada.
 - Problemas (OBS não abriu, cena ausente, falha ao parar) aparecem como notificação do Chrome.
 
+## Transcrição
+
+Ao fim de cada gravação automática, o `transcribe.sh` roda em segundo plano e gera, ao lado do vídeo e
+com o mesmo nome, o áudio mono (`.m4a`) e a transcrição (`.txt`) feita em `stt.praser.nl`
+(faster-whisper large-v3, português). Um aviso do macOS mostra "Transcrição pronta" ou
+"Falha na transcrição"; em caso de falha o erro fica em `<nome>.log`. Se o `.txt` já existir, nada é refeito.
+
+Para qualquer outro vídeo (gravação manual, download do Meet):
+
+```bash
+./transcribe.sh ~/Downloads/arquivo.mp4
+```
+
+Outro servidor: `STT_URL=https://.../v1/audio/transcriptions ./transcribe.sh video.mp4`.
+
 ## Requisitos
 
-macOS, Google Chrome, OBS 28+ (testado com 33), `python3` e `node` no PATH do terminal.
+macOS, Google Chrome, OBS 28+ (testado com 33), `python3`, `node` e `ffmpeg` (Homebrew).
 
 ## Instalação
 

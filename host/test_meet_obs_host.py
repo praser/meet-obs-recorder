@@ -122,6 +122,22 @@ class HostTest(unittest.TestCase):
         self.assertFalse(resp["ok"])
         self.assertTrue(src.exists())
 
+    def test_post_process_spawns_detached(self):
+        video = self.dir / "2026-12-17 14-03 Meet abc-defg-hij.mov"
+        video.write_text("v")
+        spawned = []
+        resp = h.handle({"cmd": "post-process", "path": str(video)}, config_path=self.config,
+                        popen=lambda argv, **kw: spawned.append((argv, kw)))
+        self.assertEqual(resp, {"ok": True})
+        argv, kw = spawned[0]
+        self.assertEqual(argv, [str(Path(h.__file__).resolve().parents[1] / "transcribe.sh"), str(video)])
+        self.assertTrue(kw["start_new_session"])
+
+    def test_post_process_missing_file(self):
+        resp = h.handle({"cmd": "post-process", "path": str(self.dir / "nope.mov")}, config_path=self.config,
+                        popen=lambda *a, **k: self.fail("should not spawn"))
+        self.assertFalse(resp["ok"])
+
     def test_unknown_command(self):
         resp = h.handle({"cmd": "format-disk"}, config_path=self.config)
         self.assertFalse(resp["ok"])
