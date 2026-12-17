@@ -1,4 +1,6 @@
+import logging
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -9,6 +11,30 @@ from fastapi.templating import Jinja2Templates
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from meetcloud import auth, config, db, mail
+
+
+_TOKEN_PATH = re.compile(r"(/(?:entrar|convite|d)/)[^/?#\s\"]+")
+
+
+def redact_tokens(text):
+    return _TOKEN_PATH.sub(r"\1[redacted]", text)
+
+
+class RedactTokensFilter(logging.Filter):
+    """Tira o token da URL (/entrar, /convite, /d) das linhas do log de acesso do uvicorn."""
+
+    def filter(self, record):
+        if isinstance(record.msg, str):
+            record.msg = redact_tokens(record.msg)
+        if isinstance(record.args, tuple):
+            record.args = tuple(redact_tokens(a) if isinstance(a, str) else a for a in record.args)
+        return True
+
+
+def install_access_log_filter():
+    logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, RedactTokensFilter) for f in logger.filters):
+        logger.addFilter(RedactTokensFilter())
 
 
 def create_app(settings, *, conn_factory, s3, mailer, clock=time.time):
@@ -56,6 +82,7 @@ def _real_s3():
 def main():
     """Fábrica para `uvicorn meetcloud.app:main --factory`."""
     settings = config.Settings.from_env(os.environ)
+    install_access_log_filter()
 
     def conn_factory():
         return db.connect(settings.DB_PATH)

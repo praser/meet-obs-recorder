@@ -463,3 +463,41 @@ def test_create_owner_cli_module_entrypoint(settings, tmp_path):
     res = subprocess.run([sys.executable, "-m", "meetcloud.admin", "create-owner", "a@example.com"],
                          env={"DB_PATH": str(tmp_path / "x.db"), "PATH": ""}, capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
+
+
+def _access_record(path):
+    return logging.LogRecord(
+        "uvicorn.access", logging.INFO, "", 0, '%s - "%s %s HTTP/%s" %d',
+        ("127.0.0.1:1234", "GET", path, "1.1", 200), None)
+
+
+@pytest.mark.parametrize("prefix", ["/entrar", "/convite", "/d"])
+def test_access_log_filter_redacts_tokens(prefix):
+    from meetcloud.app import RedactTokensFilter
+    secret = "abcDEF123_-xyzSECRET"
+    for suffix in ("", "?x=1"):
+        record = _access_record(f"{prefix}/{secret}{suffix}")
+        assert RedactTokensFilter().filter(record) is True
+        text = record.getMessage()
+        assert secret not in text and secret not in repr(record.args)
+        assert f"{prefix}/[redacted]" in text
+    other = _access_record("/chaves")
+    RedactTokensFilter().filter(other)
+    assert "/chaves" in other.getMessage()
+
+
+def test_main_installs_access_log_filter(settings, monkeypatch):
+    from dataclasses import asdict
+    from meetcloud import app as app_module
+    for k, v in asdict(settings).items():
+        monkeypatch.setenv(k, str(v))
+    monkeypatch.setenv("MAIL_DRY_RUN", "1")
+    logger = logging.getLogger("uvicorn.access")
+    for f in [f for f in logger.filters if isinstance(f, app_module.RedactTokensFilter)]:
+        logger.removeFilter(f)
+    app_module.main()
+    app_module.main()
+    added = [f for f in logger.filters if isinstance(f, app_module.RedactTokensFilter)]
+    assert len(added) == 1
+    for f in added:
+        logger.removeFilter(f)
