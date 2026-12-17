@@ -21,6 +21,7 @@ from . import links as links_module
 log = logging.getLogger("meetcloud.worker")
 
 MAX_ATTEMPTS = 3
+RETRY_DELAYS = {1: 60, 2: 600}  # espera depois da tentativa N falha
 POLL_SECONDS = 2
 CLEANUP_EVERY = 3600
 HOOKS_EVERY = 1
@@ -42,12 +43,12 @@ def _at(now):
     return int(now() if callable(now) else now)
 
 
-def _fail_job(conn, job_id, user_id, meeting_id, attempts, error, now):
-    """Conta a tentativa: volta à fila ou, na 3ª, encerra como failed (job e reunião)."""
+def _fail_job(conn, job_id, user_id, meeting_id, attempts, error, now, delay=0):
+    """Conta a tentativa: volta à fila (só depois de `delay` s) ou, na 3ª, encerra como failed (job e reunião)."""
     final = attempts >= MAX_ATTEMPTS
     with _tx(conn):
-        conn.execute("UPDATE jobs SET status=?, attempts=?, error=?, updated_at=? WHERE id=?",
-                     ("failed" if final else "queued", attempts, error, now, job_id))
+        conn.execute("UPDATE jobs SET status=?, attempts=?, error=?, updated_at=?, next_at=? WHERE id=?",
+                     ("failed" if final else "queued", attempts, error, now, now + delay, job_id))
         conn.execute("UPDATE meetings SET status=? WHERE user_id=? AND id=?",
                      ("failed" if final else "queued", user_id, meeting_id))
 
@@ -62,7 +63,8 @@ def recover(conn, *, now):
 def claim(conn, *, now):
     """Pega atomicamente o job `queued` mais antigo e o marca 'processing'; None se não há."""
     with _tx(conn):
-        job = conn.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY id LIMIT 1").fetchone()
+        job = conn.execute("SELECT * FROM jobs WHERE status='queued' AND next_at<=? ORDER BY id LIMIT 1",
+                           (_at(now),)).fetchone()
         if job is None:
             return None
         conn.execute("UPDATE jobs SET status='processing', updated_at=? WHERE id=?", (_at(now), job["id"]))
@@ -92,16 +94,11 @@ def _download(s3, storage, key, target):
 def process(conn, settings, job, *, s3, steps, links, now):
     """Processa um job já reivindicado. Nunca levanta por falha de etapa: conta a tentativa."""
     user_id, meeting_id = job["user_id"], job["meeting_id"]
-    meeting = conn.execute("SELECT * FROM meetings WHERE user_id=? AND id=?", (user_id, meeting_id)).fetchone()
-    user = conn.execute("SELECT language FROM users WHERE id=?", (user_id,)).fetchone()
-    if meeting is None or user is None:
-        return  # reunião apagada no meio do caminho (o job some junto)
-    video_key = links_module.object_key(conn, user_id, meeting_id, "video")
     work = Path(settings.TMP_DIR) / str(job["id"])
     storage = settings.storage
-    files = {"video": {"path": meeting["mac_path"], "url": None},
+    files = {"video": {"path": "", "url": None},
              "audio": {"path": None, "url": None}, "transcript": {"path": None, "url": None}}
-    info = {"id": meeting_id, "room": meeting["room"], "url": meeting["url"]}
+    info = {}
     transcription = {"language": None, "model": settings.STT_MODEL}
 
     def fire(event, **extra):
@@ -109,6 +106,13 @@ def process(conn, settings, job, *, s3, steps, links, now):
         hooks.emit(conn, user_id, event, data, now=_at(now))
 
     try:
+        meeting = conn.execute("SELECT * FROM meetings WHERE user_id=? AND id=?", (user_id, meeting_id)).fetchone()
+        user = conn.execute("SELECT language FROM users WHERE id=?", (user_id,)).fetchone()
+        if meeting is None or user is None:
+            return  # reunião apagada no meio do caminho (o job some junto)
+        video_key = links_module.object_key(conn, user_id, meeting_id, "video")
+        files["video"]["path"] = meeting["mac_path"]
+        info.update({"id": meeting_id, "room": meeting["room"], "url": meeting["url"]})
         shutil.rmtree(work, ignore_errors=True)
         work.mkdir(parents=True)
         video, audio = str(work / "video"), str(work / "audio.m4a")
@@ -126,10 +130,12 @@ def process(conn, settings, job, *, s3, steps, links, now):
 
         fire("transcription.started")
         try:
-            fixed = pipeline.language_code(user["language"])
+            fixed = pipeline.api_language(pipeline.language_code(user["language"]))
+            if user["language"] and fixed is None:
+                log.warning("idioma fixo não suportado; usando detecção")
             language = fixed or pipeline.language_code(steps.detect_language(audio))
             transcription["language"] = language
-            steps.transcribe(audio, part, language if fixed else pipeline.api_language(language))
+            steps.transcribe(audio, part, fixed or pipeline.api_language(language))
             os.replace(part, transcript)
         except Exception as error:
             raise _Stage("transcription.failed", "falha na transcrição") from error
@@ -159,7 +165,7 @@ def process(conn, settings, job, *, s3, steps, links, now):
             with contextlib.suppress(Exception):
                 fire(stage.event, error={"message": stage.message}, **stage.extra)
         _fail_job(conn, job["id"], user_id, meeting_id, job["attempts"] + 1,
-                  type(cause).__name__, _at(now))
+                  type(cause).__name__, _at(now), RETRY_DELAYS.get(job["attempts"] + 1, 0))
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -168,7 +174,13 @@ def run_once(conn, settings, *, s3, steps, links, now):
     job = claim(conn, now=now)
     if job is None:
         return False
-    process(conn, settings, job, s3=s3, steps=steps, links=links, now=now)
+    try:
+        process(conn, settings, job, s3=s3, steps=steps, links=links, now=now)
+    except Exception as error:  # nunca deixa o job preso em 'processing' nem derruba o laço
+        log.error("job %s: erro inesperado (%s)", job["id"], type(error).__name__)
+        with contextlib.suppress(Exception):
+            _fail_job(conn, job["id"], job["user_id"], job["meeting_id"], job["attempts"] + 1,
+                      type(error).__name__, _at(now), RETRY_DELAYS.get(job["attempts"] + 1, 0))
     return True
 
 

@@ -151,13 +151,13 @@ def test_transcription_failure_emits_failed(settings, conn, fake_s3, user):
 def test_three_failures_mark_failed_no_retry(settings, conn, fake_s3, user):
     job_id = setup(conn, fake_s3)
     steps = FakeSteps(fail_extract=True)
-    for _ in range(3):
-        assert worker.run_once(conn, settings, s3=fake_s3, steps=steps, links=FakeLinks(), now=NOW)
+    for n in range(3):
+        assert worker.run_once(conn, settings, s3=fake_s3, steps=steps, links=FakeLinks(), now=NOW + n * 10_000)
     row = job_row(conn, job_id)
     assert (row["status"], row["attempts"]) == ("failed", 3)
     assert conn.execute("SELECT status FROM meetings").fetchone()[0] == "failed"
-    assert worker.run_once(conn, settings, s3=fake_s3, steps=steps, links=FakeLinks(), now=NOW) is False
-    assert len(steps.calls) == 3
+    assert worker.run_once(conn, settings, s3=fake_s3, steps=steps, links=FakeLinks(), now=NOW + 99_999) is False
+    assert len([c for c in steps.calls if c[0] == "extract"]) == 3
 
 
 def test_running_job_requeued_on_start(settings, conn, fake_s3, user):
@@ -228,9 +228,74 @@ def test_tick_runs_cleanup_hourly(settings, conn, fake_s3, user):
     assert calls == [(NOW, settings.storage), (NOW + 3600, settings.storage)]
 
 
-def test_cleanup_stale_uploads_real_signature(settings, conn, fake_s3, user):
-    state = worker.State()
-    worker.tick(conn, settings, state, now=NOW, s3=fake_s3, steps=FakeSteps(), links=FakeLinks())
+def test_cleanup_stale_uploads_real_signature(settings, conn, fake_s3, user, caplog):
+    conn.execute("INSERT INTO meetings(id, user_id, created_at) VALUES ('old', 1, ?)", (NOW,))
+    upload_id = fake_s3.create_multipart(settings.storage, "u/1/old/v.mov")
+    conn.execute("INSERT INTO uploads(user_id, meeting_id, key, s3_upload_id, size, part_size, status, updated_at) "
+                 "VALUES (1,'old','u/1/old/v.mov',?,5,5,'open',?)", (upload_id, NOW - 8 * 86400))
+    worker.tick(conn, settings, worker.State(), now=NOW, s3=fake_s3, steps=FakeSteps(), links=FakeLinks())
+    assert "limpeza de envios falhou" not in caplog.text
+    assert upload_id not in fake_s3.multiparts
+    assert conn.execute("SELECT status FROM uploads").fetchone()[0] == "aborted"
+
+
+def test_retry_backoff_and_other_jobs_still_run(settings, conn, fake_s3, user):
+    first = add_job(conn, "m1", key="u/1/m1/a.mov")
+    second = add_job(conn, "m2", key="u/1/m2/b.mov")
+    fake_s3.objects["u/1/m1/a.mov"] = b"A"
+    fake_s3.objects["u/1/m2/b.mov"] = b"B"
+    kw = dict(s3=fake_s3, links=FakeLinks())
+    assert worker.run_once(conn, settings, steps=FakeSteps(fail_extract=True), now=NOW, **kw)
+    assert job_row(conn, first)["next_at"] == NOW + 60
+    assert worker.run_once(conn, settings, steps=FakeSteps(), now=NOW + 1, **kw)  # o outro segue
+    assert job_row(conn, second)["status"] == "done"
+    assert worker.run_once(conn, settings, steps=FakeSteps(), now=NOW + 59, **kw) is False
+    assert worker.run_once(conn, settings, steps=FakeSteps(fail_extract=True), now=NOW + 60, **kw)
+    assert job_row(conn, first)["next_at"] == NOW + 660
+    assert worker.run_once(conn, settings, steps=FakeSteps(), now=NOW + 659, **kw) is False
+    assert worker.run_once(conn, settings, steps=FakeSteps(), now=NOW + 660, **kw)
+    assert job_row(conn, first)["status"] == "done"
+
+
+def test_recover_keeps_next_at_now(settings, conn, user):
+    job_id = add_job(conn, status="processing")
+    worker.recover(conn, now=NOW)
+    assert job_row(conn, job_id)["next_at"] == NOW
+
+
+def test_unsupported_fixed_language_falls_back_to_detection(settings, conn, fake_s3, user, caplog):
+    conn.execute("UPDATE users SET language='klingon-xyz'")
+    job_id = setup(conn, fake_s3)
+    steps = FakeSteps(detected="pt")
+    run(conn, settings, fake_s3, steps, job_id)
+    assert ("detect",) in steps.calls and ("transcribe", "pt") in steps.calls
+    assert "idioma fixo não suportado" in caplog.text and "klingon" not in caplog.text
+    assert job_row(conn, job_id)["status"] == "done"
+
+
+def test_supported_fixed_language_code_used_as_is(settings, conn, fake_s3, user):
+    conn.execute("UPDATE users SET language='es'")
+    job_id = setup(conn, fake_s3)
+    steps = FakeSteps()
+    run(conn, settings, fake_s3, steps, job_id)
+    assert ("detect",) not in steps.calls and ("transcribe", "es") in steps.calls
+
+
+def test_unexpected_error_in_reads_requeues_job(settings, conn, fake_s3, user):
+    job_id = add_job(conn)
+
+    class Boom:
+        def __init__(self, inner):
+            self.inner = inner
+
+        def execute(self, sql, *args):
+            if sql.startswith("SELECT * FROM meetings"):
+                raise RuntimeError("db busy")
+            return self.inner.execute(sql, *args)
+
+    assert worker.run_once(Boom(conn), settings, s3=fake_s3, steps=FakeSteps(), links=FakeLinks(), now=NOW)
+    row = job_row(conn, job_id)
+    assert (row["status"], row["attempts"]) == ("queued", 1)
 
 
 def test_hooks_pump_calls_run_due_until_stopped(settings, conn):

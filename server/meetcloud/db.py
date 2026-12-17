@@ -110,6 +110,9 @@ MIGRATIONS = [
     """
     CREATE INDEX jobs_status_idx ON jobs(status)
     """,
+    """
+    ALTER TABLE jobs ADD COLUMN next_at INTEGER NOT NULL DEFAULT 0
+    """,
 ]
 
 
