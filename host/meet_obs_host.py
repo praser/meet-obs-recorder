@@ -47,14 +47,29 @@ def _rename(path, base):
     return {"ok": True, "path": str(target)}
 
 
+def _obs_running(run):
+    return run(["pgrep", "-x", "OBS"], capture_output=True).returncode == 0
+
+
+def _clear_stale_sentinels(config_path):
+    """OBS 33 can crash while quitting (ScreenCaptureKit audio), leaving run_* markers that make
+    the next launch stop at the "not shut down correctly / Safe Mode" dialog. Only call when OBS
+    is not running, so every marker is stale."""
+    sentinel_dir = Path(config_path).parents[2] / ".sentinel"
+    for marker in sentinel_dir.glob("run_*"):
+        marker.unlink(missing_ok=True)
+
+
 def handle(msg, *, config_path=CONFIG_PATH, run=subprocess.run):
     try:
         cmd = msg.get("cmd")
         if cmd == "get-config":
             return _get_config(config_path)
         if cmd == "is-obs-running":
-            return {"ok": True, "running": run(["pgrep", "-x", "OBS"], capture_output=True).returncode == 0}
+            return {"ok": True, "running": _obs_running(run)}
         if cmd == "launch-obs":
+            if not _obs_running(run):
+                _clear_stale_sentinels(config_path)
             run(["open", "-g", "-a", "OBS", "--args", "--minimize-to-tray", "--disable-shutdown-check"], check=True)
             return {"ok": True}
         if cmd == "quit-obs":

@@ -57,7 +57,32 @@ class HostTest(unittest.TestCase):
     def test_launch_obs_command(self):
         run = fake_run()
         self.assertEqual(h.handle({"cmd": "launch-obs"}, config_path=self.config, run=run), {"ok": True})
-        self.assertEqual(run.calls, [["open", "-g", "-a", "OBS", "--args", "--minimize-to-tray", "--disable-shutdown-check"]])
+        self.assertEqual(run.calls[-1], ["open", "-g", "-a", "OBS", "--args", "--minimize-to-tray", "--disable-shutdown-check"])
+
+    def make_sentinels(self):
+        # config lives at <obs_dir>/plugin_config/obs-websocket/config.json
+        obs_dir = self.dir / "obs-studio"
+        self.config = obs_dir / "plugin_config/obs-websocket/config.json"
+        self.config.parent.mkdir(parents=True)
+        sentinel = obs_dir / ".sentinel"
+        sentinel.mkdir()
+        files = [sentinel / "run_aaa", sentinel / "run_bbb"]
+        for f in files:
+            f.touch()
+        other = sentinel / "keep.txt"
+        other.touch()
+        return files, other
+
+    def test_launch_clears_stale_sentinels_when_obs_not_running(self):
+        files, other = self.make_sentinels()
+        h.handle({"cmd": "launch-obs"}, config_path=self.config, run=fake_run(1))
+        self.assertFalse(any(f.exists() for f in files))
+        self.assertTrue(other.exists())
+
+    def test_launch_keeps_sentinels_when_obs_running(self):
+        files, _ = self.make_sentinels()
+        h.handle({"cmd": "launch-obs"}, config_path=self.config, run=fake_run(0))
+        self.assertTrue(all(f.exists() for f in files))
 
     def test_quit_obs_command(self):
         run = fake_run()
