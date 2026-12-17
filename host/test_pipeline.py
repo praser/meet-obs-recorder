@@ -252,6 +252,41 @@ class PipelineTest(unittest.TestCase):
             steps._with_auth(lambda h: None)
         self.assertNotIn("SEGREDO", str(ctx.exception))
 
+    def test_curl_args_hardening(self):
+        args = p.Steps({**p.STT_DEFAULTS}, None, lambda m: None)._curl_args("/a.m4a", None)
+        self.assertEqual(args[:2], ["curl", "-q"])
+        self.assertIn("-g", args)
+        self.assertEqual(args[args.index("--connect-timeout") + 1], "10")
+        self.assertEqual(args[args.index("--max-time") + 1], "7200")
+        self.assertEqual(args[args.index("--speed-limit") + 1], "1")
+        self.assertEqual(args[args.index("--speed-time") + 1], "300")
+        self.assertNotIn("--noproxy", args)
+        own = p.Steps({**p.STT_DEFAULTS, "STT_MAX_TIME": "99", "STT_NOPROXY": True}, None, lambda m: None)
+        args = own._curl_args("/a.m4a", None)
+        self.assertEqual(args[args.index("--max-time") + 1], "99")
+        self.assertEqual(args[args.index("--noproxy") + 1], "*")
+
+    def test_main_bad_headers_returns_2_and_notifies_without_values(self):
+        import io, contextlib
+        cfg = Path(self.tmp.name) / "stt.env"
+        cfg.write_text('STT_HEADERS={"Host": "SEGREDO"}\n')
+        notes, old, old_notify = [], os.environ.get("STT_CONFIG"), p.notify
+        os.environ["STT_CONFIG"] = str(cfg)
+        p.notify = notes.append
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(p.main(["transcribe", str(self.video)]), 2)
+        finally:
+            p.notify = old_notify
+            if old is None:
+                del os.environ["STT_CONFIG"]
+            else:
+                os.environ["STT_CONFIG"] = old
+        self.assertEqual(len(notes), 1)
+        self.assertIn("STT_HEADERS", notes[0])
+        self.assertNotIn("SEGREDO", notes[0] + err.getvalue())
+
     def test_curl_args_resolve_and_proto(self):
         steps = p.Steps({**p.STT_DEFAULTS, "STT_RESOLVE": "stt.example:443:[2001:db8::1]", "STT_PROTO": "=https"},
                         None, lambda m: None)

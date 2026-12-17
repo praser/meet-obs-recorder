@@ -27,6 +27,7 @@ POLL_SECONDS = 2
 CLEANUP_EVERY = 3600
 HOOKS_EVERY = 1
 CHUNK = 1 << 20
+ACCOUNT_STT_MAX_TIME = 7200  # s, total por chamada ao STT próprio
 
 
 @contextlib.contextmanager
@@ -102,6 +103,7 @@ def _account_stt(settings, user):
     prende o curl ao IP checado (`--resolve`); só https (http só no ajuste de teste); sem redirecionamentos."""
     url = user["stt_url"]
     allow = settings.ALLOW_PRIVATE_WEBHOOKS_FOR_TESTS
+    hooks.validate_account_url(url)
     ips = hooks.check_url(url, allow_private=allow)
     parts, port = hooks._parse(url)
     ip = f"[{ips[0]}]" if ":" in ips[0] else ips[0]
@@ -109,7 +111,8 @@ def _account_stt(settings, user):
     headers = json.loads(crypto.open_(settings.DATA_KEY, user["stt_headers_enc"])) if user["stt_headers_enc"] else {}
     return {"STT_URL": url, "STT_MODEL": user["stt_model"], "STT_API_KEY": key, "STT_STREAM": "true",
             "STT_LANGUAGE": "", "STT_HEADERS": headers, "STT_RESOLVE": f"{parts.hostname}:{port}:{ip}",
-            "STT_PROTO": "=http,https" if allow else "=https"}
+            "STT_PROTO": "=http,https" if allow else "=https",
+            "STT_NOPROXY": True, "STT_MAX_TIME": str(ACCOUNT_STT_MAX_TIME)}
 
 
 def process(conn, settings, job, *, s3, steps, links, now, make_steps=None):

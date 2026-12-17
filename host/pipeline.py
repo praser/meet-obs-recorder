@@ -29,6 +29,7 @@ TOKEN_RE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 # The API key has its own setting (STT_API_KEY); these must never be set through STT_HEADERS.
 FORBIDDEN_HEADERS = {"host", "content-length", "transfer-encoding", "connection", "content-type", "authorization"}
 MAX_HEADER_VALUE = 1000
+MAX_TIME = 7200  # seconds, whole curl call
 STT_CONFIG = Path.home() / ".config/meet-obs-recorder/stt.env"
 SAMPLE_SECONDS = 30
 LANGUAGES = {
@@ -152,7 +153,12 @@ class Steps:
                    "-vn", "-ac", "1", "-c:a", "aac", "-b:a", "48k", audio])
 
     def _curl_args(self, audio, header_file):
-        args = ["curl", "-NsS", "--fail-with-body"]
+        # -q first: ignore any .curlrc. -g: no URL globbing ({a,b}, [1-3]) that would dodge the checked --resolve.
+        args = ["curl", "-q", "-NsS", "-g", "--fail-with-body", "--connect-timeout", "10",
+                "--max-time", str(self.stt.get("STT_MAX_TIME") or MAX_TIME),
+                "--speed-limit", "1", "--speed-time", "300"]
+        if self.stt.get("STT_NOPROXY"):
+            args += ["--noproxy", "*"]
         if self.stt.get("STT_PROTO"):
             args += ["--proto", self.stt["STT_PROTO"]]
         if self.stt.get("STT_RESOLVE"):
@@ -305,6 +311,7 @@ def main(argv):
         stt = load_stt_config()
     except ValueError as error:
         print(str(error), file=sys.stderr)
+        notify(str(error))
         return 2
     storage = webhooks.load_config().get("storage") or None
     base = str(Path(video).with_suffix(""))

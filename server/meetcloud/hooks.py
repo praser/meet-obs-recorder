@@ -3,6 +3,7 @@ import http.client
 import ipaddress
 import json
 import logging
+import re
 import socket
 import ssl
 from datetime import datetime
@@ -46,6 +47,34 @@ def _parse(url):
     if not parts.hostname:
         raise BlockedURL("URL sem endereço")
     return parts, port or (443 if parts.scheme == "https" else 80)
+
+
+_LDH_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+
+
+def validate_account_url(url):
+    """Extra rules for URLs handed to curl: no userinfo (secrets go in key/headers) and a strict host:
+    an LDH DNS name, an IPv4 literal or a bracketed IPv6. Raises BlockedURL (pt-BR); returns (host, port)."""
+    parts, port = _parse(url)
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        raise BlockedURL("a URL não pode conter usuário e senha; use a chave ou os cabeçalhos")
+    host = parts.netloc.rpartition(":")[0] if parts.netloc.rpartition(":")[2].isdigit() and not parts.netloc.endswith("]") \
+        else parts.netloc
+    if host.startswith("["):
+        try:
+            if not host.endswith("]") or ipaddress.ip_address(host[1:-1]).version != 6:
+                raise ValueError
+        except ValueError:
+            raise BlockedURL("endereço IPv6 inválido") from None
+        return parts.hostname, port
+    try:
+        ipaddress.IPv4Address(host)
+        return host, port
+    except ValueError:
+        pass
+    if len(host) > 253 or not all(_LDH_LABEL.fullmatch(label) for label in host.split(".")):
+        raise BlockedURL("nome de servidor inválido (use apenas letras, números, hífen e pontos)")
+    return host, port
 
 
 def check_url(url, *, resolve=socket.getaddrinfo, allow_private=False):

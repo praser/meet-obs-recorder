@@ -10,6 +10,7 @@ import json
 import logging
 import re
 import time
+from urllib.parse import urlsplit
 
 import pipeline  # host/pipeline.py
 from cryptography.fernet import InvalidToken
@@ -362,7 +363,12 @@ async def webhook_delete(request: Request, hook_id: int, user=Depends(auth.curre
 
 # ---------- conta ----------
 
-def _account_page(request, user, *, status=200, error=None, form=None):
+def _origin(url):
+    parts = urlsplit(url)
+    return (parts.scheme, (parts.hostname or "").lower(), parts.port or (443 if parts.scheme == "https" else 80))
+
+
+def _account_page(request, user, *, status=200, error=None, form=None, notice=None):
     settings = request.app.state.settings
     own = bool(user["stt_url"])
     stt = {"own": own, "url": user["stt_url"] or "", "model": user["stt_model"] or "",
@@ -370,7 +376,7 @@ def _account_page(request, user, *, status=200, error=None, form=None):
            "header_names": _masked_headers(settings, {"headers_enc": user["stt_headers_enc"]}) if own else []}
     if form:
         stt.update(url=form.get("url", stt["url"]), model=form.get("model", stt["model"]))
-    return _page(request, "conta.html", user, status=status, error=error, stt=stt, mask=MASK)
+    return _page(request, "conta.html", user, status=status, error=error, notice=notice, stt=stt, mask=MASK)
 
 
 @router.get("/conta", response_class=HTMLResponse)
@@ -411,6 +417,7 @@ async def _read_stt_form(request, form):
         try:
             if not allow and url[:8].lower() != "https://":
                 raise hooks.BlockedURL("use uma URL https")
+            hooks.validate_account_url(url)
             await run_in_threadpool(lambda: hooks.check_url(url, allow_private=allow))
         except hooks.BlockedURL as blocked:
             raise ValueError(f"URL recusada: {blocked}.") from None
@@ -429,20 +436,29 @@ async def set_stt(request: Request, user=Depends(auth.current_user), conn=Depend
         return _account_page(request, user, status=400, error=error,
                              form={"url": str(form.get("url") or "")[:MAX_URL], "model": str(form.get("model") or "")[:200]})
     settings = request.app.state.settings
+    moved = bool(user["stt_url"]) and _origin(user["stt_url"]) != _origin(fields["url"])
+    dropped = False
     if fields["key"]:
         key_enc = crypto.seal(settings.DATA_KEY, fields["key"])
     elif form.get("clear_key"):
         key_enc = ""
     else:
-        key_enc = (user["stt_key_enc"] or "") if user["stt_url"] else ""
+        key_enc = "" if moved else ((user["stt_key_enc"] or "") if user["stt_url"] else "")
+        dropped = dropped or (moved and bool(user["stt_key_enc"]))
     if fields["headers"]:
         headers_enc = _seal_headers(settings, fields["headers"])
     elif form.get("clear_headers"):
         headers_enc = ""
     else:
-        headers_enc = (user["stt_headers_enc"] or "") if user["stt_url"] else ""
+        headers_enc = "" if moved else ((user["stt_headers_enc"] or "") if user["stt_url"] else "")
+        dropped = dropped or (moved and bool(user["stt_headers_enc"]))
     conn.execute("UPDATE users SET stt_url=?, stt_model=?, stt_key_enc=?, stt_headers_enc=? WHERE id=?",
                  (fields["url"], fields["model"], key_enc, headers_enc, user["id"]))
+    if dropped:
+        fresh = conn.execute("SELECT * FROM users WHERE id=?", (user["id"],)).fetchone()
+        merged = {**dict(fresh), "csrf": user["csrf"]}
+        return _account_page(request, merged, notice="O servidor mudou: a chave e os cabeçalhos guardados foram "
+                             "removidos por segurança. Informe-os de novo se o novo servidor precisar deles.")
     return RedirectResponse("/conta", status_code=303)
 
 

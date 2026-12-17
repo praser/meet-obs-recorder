@@ -93,6 +93,10 @@ def test_blank_key_and_headers_keep_current_and_edit_replaces(client, conn, outb
     {"url": "https://10.0.0.5/x"}, {"url": "https://127.0.0.1/x"}, {"url": "https://[::ffff:192.168.0.1]/x"},
     {"url": "http://93.184.216.34/x"}, {"url": "ftp://93.184.216.34/x"},
     {"headers": "Host: x"}, {"headers": "authorization: Bearer SEGREDO"}, {"headers": "Content-Type: x"},
+    {"url": "https://{a,b}.attacker.example/x"}, {"url": "https://a[1-2].attacker.example/x"},
+    {"url": "https://[93.184.216.34]/x"},
+    {"url": "https://user:pw@93.184.216.34/x"}, {"url": "https://user@93.184.216.34/x"},
+    {"url": "https://under_score.example/x"}, {"url": "https://-a.example/x"}, {"url": "https://a..example/x"},
     {"headers": "sem dois pontos"}, {"headers": "X: a\x00b"},
 ])
 def test_invalid_stt_refused(client, conn, outbox_mail, over):
@@ -101,6 +105,21 @@ def test_invalid_stt_refused(client, conn, outbox_mail, over):
     assert resp.status_code == 400
     assert row(conn, a)["stt_url"] is None
     assert "SEGREDO" not in resp.text and KEY not in resp.text
+
+
+def test_host_change_drops_stored_secrets_unless_reentered(client, conn, outbox_mail, settings):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    save(ca)
+    resp = save(ca, url="https://93.184.216.40/v1", key="", headers="")
+    assert resp.status_code == 200 and "removidos" in resp.text
+    r = row(conn, a)
+    assert r["stt_url"] == "https://93.184.216.40/v1" and r["stt_key_enc"] == "" and r["stt_headers_enc"] == ""
+    save(ca)
+    save(ca, url="https://93.184.216.41/v1", key="nova", headers="")
+    r = row(conn, a)
+    assert crypto.open_(settings.DATA_KEY, r["stt_key_enc"]) == "nova" and r["stt_headers_enc"] == ""
+    save(ca, url="https://93.184.216.41/outro/caminho", key="", headers="")  # same host: keeps
+    assert crypto.open_(settings.DATA_KEY, row(conn, a)["stt_key_enc"]) == "nova"
 
 
 def test_http_allowed_only_with_test_flag(client, conn, outbox_mail, settings):
@@ -201,7 +220,7 @@ def test_worker_uses_account_stt_with_resolve_and_proto(settings, conn, fake_s3,
     assert stt["STT_MODEL"] == "whisper-1" and stt["STT_API_KEY"] == KEY
     assert stt["STT_HEADERS"] == {"CF-Access-Client-Id": "idv"}
     assert stt["STT_RESOLVE"] == "stt.cliente.example:8443:93.184.216.34"
-    assert stt["STT_PROTO"] == "=https"
+    assert stt["STT_PROTO"] == "=https" and stt["STT_NOPROXY"] is True and int(stt["STT_MAX_TIME"]) > 0
     assert ("transcribe", "pt") in own.calls and not [c for c in service.calls if c[0] == "transcribe"]
     assert [c[0] for c in service.calls] == ["extract"]  # extraction stays on the service steps
     evs = events(conn)
@@ -271,7 +290,7 @@ def test_worker_checks_url_on_every_use_dns_change(settings, conn, fake_s3, user
 
 def test_worker_own_stt_failure_is_fixed_message_and_logs_only_host(settings, conn, fake_s3, user, monkeypatch, caplog):
     monkeypatch.setattr(worker.hooks, "check_url", lambda url, **kw: ["93.184.216.34"])
-    own_stt(conn, settings, url="https://user:pw@stt.cliente.example/caminho-secreto?t=1")
+    own_stt(conn, settings, url="https://stt.cliente.example/caminho-secreto?t=1")
     job_id = setup(conn, fake_s3)
     with caplog.at_level(logging.DEBUG):
         run_with(conn, settings, fake_s3, job_id, factory=lambda s: FakeSteps(fail_transcribe=True))
@@ -279,7 +298,7 @@ def test_worker_own_stt_failure_is_fixed_message_and_logs_only_host(settings, co
     assert evs[-1][0] == "transcription.failed" and evs[-1][1]["error"] == {"message": "falha na transcrição"}
     assert job_row(conn, job_id)["attempts"] == 1
     assert "https://stt.cliente.example" in caplog.text
-    for leak in ("caminho-secreto", "pw", KEY, "t=1", "Speaches"):
+    for leak in ("caminho-secreto", KEY, "t=1", "Speaches"):
         assert leak not in caplog.text, leak
 
 
@@ -300,3 +319,18 @@ def test_worker_other_accounts_stt_not_used(settings, conn, fake_s3, user, monke
     job_id = setup(conn, fake_s3)
     _, made = run_with(conn, settings, fake_s3, job_id)
     assert made == []
+
+
+@pytest.mark.parametrize("url", ["https://{a,b}.attacker.example/x", "https://a[1-2].attacker.example/x",
+                                 "https://user:pw@stt.cliente.example/x", "https://user@stt.cliente.example/x",
+                                 "https://under_score.example/x"])
+def test_worker_refuses_glob_and_userinfo_urls_before_resolving(settings, conn, fake_s3, user, monkeypatch, url):
+    called = []
+    monkeypatch.setattr(worker.hooks, "check_url", lambda u, **kw: called.append(u) or ["93.184.216.34"])
+    own_stt(conn, settings, url=url)
+    job_id = setup(conn, fake_s3)
+    own = FakeSteps()
+    run_with(conn, settings, fake_s3, job_id, factory=lambda s: own)
+    assert called == [] and own.calls == []
+    assert events(conn)[-1][0] == "transcription.failed"
+    assert job_row(conn, job_id)["attempts"] == 1

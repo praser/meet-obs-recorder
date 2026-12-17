@@ -4,6 +4,7 @@
 <h1>Conta</h1>
 <p>{{ user.email }}</p>
 {% if error %}<div class="error">{{ error }}</div>{% endif %}
+{% if notice %}<p class="muted">{{ notice }}</p>{% endif %}
 <h2>Idioma da transcrição</h2>
 <p class="muted">Vazio detecta o idioma automaticamente. Para fixar, informe o código de 2 ou 3 letras (por exemplo pt, en, es).</p>
 <form method="post" action="/conta/idioma">
