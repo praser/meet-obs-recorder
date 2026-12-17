@@ -24,7 +24,7 @@ log = logging.getLogger("meetcloud.api")
 PART_SIZE = 64 * 1024 * 1024
 MAX_PARTS = 10000
 STALE_AFTER = 7 * 86400
-PART_TIMEOUT = 300  # s, tempo total para receber uma parte
+PART_IDLE_TIMEOUT = 60  # s sem chegar byte do corpo; sem limite total (uplinks lentos precisam terminar)
 CLIENT_EVENTS = {"meeting.started", "meeting.finished", "recording.started", "recording.finished",
                  "recording.failed"}
 
@@ -227,19 +227,23 @@ async def put_part(upload_id: int, n: int, request: Request, user=Depends(auth.a
     received = 0
     reached_end = overrun = disconnected = timed_out = False
     try:
-        async with asyncio.timeout(PART_TIMEOUT):
-            async for chunk in request.stream():
-                received += len(chunk)
-                if received > expected:
-                    overrun = True
-                    break
-                if upload.done():
-                    break
-                if chunk:
-                    await pipe.feed(chunk)
-            else:
+        stream = request.stream().__aiter__()
+        while True:
+            try:
+                async with asyncio.timeout(PART_IDLE_TIMEOUT):  # reinicia a cada bloco
+                    chunk = await stream.__anext__()
+            except StopAsyncIteration:
                 await pipe.feed(_EOF)
                 reached_end = True
+                break
+            received += len(chunk)
+            if received > expected:
+                overrun = True
+                break
+            if upload.done():
+                break
+            if chunk:
+                await pipe.feed(chunk)
     except TimeoutError:
         timed_out = True
     except ClientDisconnect:
@@ -256,7 +260,7 @@ async def put_part(upload_id: int, n: int, request: Request, user=Depends(auth.a
     except OSError:
         pass
     if timed_out:
-        raise HTTPException(408, "tempo esgotado recebendo a parte")
+        raise HTTPException(408, "corpo parado por tempo demais")
     if disconnected:
         raise _bad("conexão interrompida")
     if overrun:

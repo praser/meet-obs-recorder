@@ -342,7 +342,7 @@ def test_restart_after_complete_returns_it_without_side_effects(client, conn, al
 
 # ---- ASGI cru: controla o corpo bloco a bloco ----
 
-async def asgi_put(app, path, chunks, *, length, key="key-a", stall=False):
+async def asgi_put(app, path, chunks, *, length, key="key-a", stall=False, gap=0):
     headers = [(b"authorization", f"Bearer {key}".encode()), (b"content-length", str(length).encode())]
     scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "PUT", "path": path,
              "raw_path": path.encode(), "query_string": b"", "headers": headers, "client": ("1.1.1.1", 1),
@@ -354,6 +354,8 @@ async def asgi_put(app, path, chunks, *, length, key="key-a", stall=False):
 
     async def receive():
         if messages:
+            if gap:
+                await asyncio.sleep(gap)
             return messages.pop(0)
         await never.wait()
         return {"type": "http.disconnect"}
@@ -395,7 +397,7 @@ def test_body_longer_than_content_length_400_and_thread_released(settings, conn,
 
 
 def test_stalled_body_times_out_408_and_thread_released(settings, conn, alice, fake_s3, clock, monkeypatch):
-    monkeypatch.setattr(api, "PART_TIMEOUT", 0.3)
+    monkeypatch.setattr(api, "PART_IDLE_TIMEOUT", 0.3)
     s3 = TrackS3(fake_s3)
     app = make_app(settings, s3, clock)
     uid = start(TestClient(app))["upload_id"]
@@ -422,3 +424,14 @@ def test_more_concurrent_parts_than_threads_does_not_wedge(settings, conn, alice
 
     statuses = asyncio.run(asyncio.wait_for(main(), 20))
     assert statuses == [200] * jobs
+
+
+def test_slow_trickle_under_idle_timeout_succeeds(settings, conn, alice, fake_s3, clock, monkeypatch):
+    monkeypatch.setattr(api, "PART_IDLE_TIMEOUT", 0.3)
+    app = make_app(settings, fake_s3, clock)
+    uid = start(TestClient(app))["upload_id"]
+    # 8 blocos com 0,12 s entre eles: ~1 s no total, bem acima do tempo ocioso, mas nenhuma pausa o atinge
+    status = asyncio.run(asyncio.wait_for(asgi_put(
+        app, f"/api/uploads/{uid}/parts/1", [bytes([i]) for i in range(8)], length=8, gap=0.12), 20))
+    assert status == 200
+    assert json.loads(conn.execute("SELECT parts_json FROM uploads").fetchone()[0]).keys() == {"1"}
