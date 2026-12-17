@@ -1,0 +1,155 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+import pipeline as p
+
+MEETING = {"id": "abc-defg-hij_2026-12-17T14:03:22-03:00", "room": "abc-defg-hij", "url": "https://meet.google.com/abc-defg-hij"}
+
+
+class FakeSteps:
+    def __init__(self, language="pt", detected="portuguese", fail=None, upload_fail=()):
+        self.language, self.detected, self.fail, self.upload_fail = language, detected, fail, set(upload_fail)
+        self.calls = []
+
+    def extract_audio(self, video, audio):
+        self.calls.append("extract")
+        if self.fail == "extract":
+            raise RuntimeError("ffmpeg quebrou")
+        Path(audio).write_text("audio")
+
+    def detect_language(self, audio):
+        self.calls.append("detect")
+        return self.detected
+
+    def transcribe(self, audio, part, language):
+        self.calls.append(("transcribe", language))
+        if self.fail == "transcribe":
+            raise RuntimeError("HTTP 502")
+        Path(part).write_text("Olá.\n")
+
+    def upload(self, path):
+        name = Path(path).suffix
+        self.calls.append(("upload", name))
+        if name in self.upload_fail:
+            raise RuntimeError("AccessDenied")
+        return f"https://s3/{Path(path).name}?sig"
+
+
+class PipelineTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.video = Path(self.tmp.name) / "2026-12-17 14-03 Meet abc-defg-hij (2).mov"
+        self.video.write_text("video")
+        self.base = self.video.with_suffix("")
+        self.events, self.notes = [], []
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_pipeline(self, steps, *, stt=None, storage=True, meeting=MEETING):
+        stt = {"STT_LANGUAGE": "", "STT_MODEL": "m", **(stt or {})}
+        return p.run(str(self.video), meeting, stt=stt, steps=steps, storage_enabled=storage,
+                     emit=lambda e, d: self.events.append((e, d)), notify=self.notes.append)
+
+    def names(self):
+        return [e for e, _ in self.events]
+
+    def test_happy_path_events_urls_and_language(self):
+        steps = FakeSteps()
+        self.assertEqual(self.run_pipeline(steps), 0)
+        self.assertEqual(self.names(), [
+            "audio_extraction.started", "audio_extraction.finished",
+            "transcription.started", "transcription.finished",
+            "upload.started", "upload.finished", "upload.started", "upload.finished", "upload.started", "upload.finished",
+            "processing.finished"])
+        self.assertEqual([c for c in steps.calls if c[0] == "upload"], [("upload", ".m4a"), ("upload", ".txt"), ("upload", ".mov")])
+        final = self.events[-1][1]
+        self.assertEqual(final["meeting"], MEETING)
+        self.assertEqual(final["transcription"], {"language": "pt", "model": "m"})
+        self.assertEqual(final["files"]["video"], {"path": str(self.video), "url": f"https://s3/{self.video.name}?sig"})
+        self.assertTrue(final["files"]["transcript"]["url"].startswith("https://s3/"))
+        self.assertEqual(self.events[4][1]["upload"], {"file": "audio"})
+        self.assertIn(("transcribe", "pt"), steps.calls)
+        self.assertEqual(Path(f"{self.base}.txt").read_text(), "Olá.\n")
+        self.assertEqual(self.notes, [f"Transcrição pronta: {self.base.name}"])
+
+    def test_fixed_language_skips_detection(self):
+        steps = FakeSteps()
+        self.run_pipeline(steps, stt={"STT_LANGUAGE": "en"})
+        self.assertNotIn("detect", steps.calls)
+        self.assertIn(("transcribe", "en"), steps.calls)
+        self.assertEqual(self.events[-1][1]["transcription"]["language"], "en")
+
+    def test_unknown_detection_reports_null_and_lets_service_detect(self):
+        steps = FakeSteps(detected=None)
+        self.run_pipeline(steps)
+        self.assertIn(("transcribe", None), steps.calls)
+        self.assertIsNone(self.events[-1][1]["transcription"]["language"])
+
+    def test_extraction_failure(self):
+        steps = FakeSteps(fail="extract")
+        self.assertEqual(self.run_pipeline(steps), 1)
+        self.assertEqual(self.names(), ["audio_extraction.started", "audio_extraction.failed"])
+        self.assertEqual(self.events[-1][1]["error"], {"message": "ffmpeg quebrou"})
+        self.assertIn("ffmpeg quebrou", Path(f"{self.base}.log").read_text())
+        self.assertEqual(self.notes, [f"Falha na transcrição: {self.base.name}"])
+
+    def test_transcription_failure_no_uploads(self):
+        steps = FakeSteps(fail="transcribe")
+        self.assertEqual(self.run_pipeline(steps), 1)
+        self.assertEqual(self.names()[-1], "transcription.failed")
+        self.assertNotIn("upload.started", self.names())
+        self.assertFalse(Path(f"{self.base}.txt").exists())
+        self.assertFalse(Path(f"{self.base}.txt.part").exists())
+
+    def test_upload_failure_continues(self):
+        steps = FakeSteps(upload_fail={".txt"})
+        self.assertEqual(self.run_pipeline(steps), 0)
+        failed = [d for e, d in self.events if e == "upload.failed"]
+        self.assertEqual(failed[0]["upload"], {"file": "transcript"})
+        self.assertEqual(failed[0]["error"], {"message": "AccessDenied"})
+        final = self.events[-1][1]
+        self.assertIsNone(final["files"]["transcript"]["url"])
+        self.assertIsNotNone(final["files"]["video"]["url"])
+
+    def test_without_storage_no_uploads(self):
+        self.run_pipeline(FakeSteps(), storage=False)
+        self.assertNotIn("upload.started", self.names())
+        self.assertIsNone(self.events[-1][1]["files"]["video"]["url"])
+        self.assertEqual(self.names()[-1], "processing.finished")
+
+    def test_existing_transcript_does_nothing(self):
+        Path(f"{self.base}.txt").write_text("já")
+        steps = FakeSteps()
+        self.assertEqual(self.run_pipeline(steps), 0)
+        self.assertEqual((self.events, steps.calls), ([], []))
+
+    def test_meeting_from_filename(self):
+        self.assertEqual(p.meeting_from_filename(str(self.video)),
+                         {"id": "abc-defg-hij_2026-12-17T14:03", "room": "abc-defg-hij", "url": "https://meet.google.com/abc-defg-hij"})
+        self.assertIsNone(p.meeting_from_filename("/x/Hey-Buddy-standup.mp4"))
+
+    def test_language_code(self):
+        self.assertEqual(p.language_code("portuguese"), "pt")
+        self.assertEqual(p.language_code("English"), "en")
+        self.assertEqual(p.language_code("pt"), "pt")
+        self.assertEqual(p.language_code("klingon"), "klingon")
+        self.assertIsNone(p.language_code(None))
+        self.assertIsNone(p.language_code(""))
+
+    def test_load_stt_config_rules(self):
+        cfg = Path(self.tmp.name) / "stt.env"
+        cfg.write_text('# c\nSTT_URL=https://x/v1\nSTT_MODEL="whisper-1"\nSTT_API_KEY=sk-1   # comentário\nOTHER=1\n')
+        c = p.load_stt_config({"STT_MODEL": "env-model"}, cfg)
+        self.assertEqual(c["STT_URL"], "https://x/v1")
+        self.assertEqual(c["STT_MODEL"], "env-model")
+        self.assertEqual(c["STT_API_KEY"], "sk-1")
+        self.assertEqual(c["STT_STREAM"], "true")
+        self.assertNotIn("OTHER", c)
+        d = p.load_stt_config({}, Path(self.tmp.name) / "missing.env")
+        self.assertEqual(d["STT_URL"], "https://stt.praser.nl/v1/audio/transcriptions")
+
+
+if __name__ == "__main__":
+    unittest.main()

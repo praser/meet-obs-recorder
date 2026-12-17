@@ -133,6 +133,15 @@ class HostTest(unittest.TestCase):
         self.assertEqual(argv, [str(Path(h.__file__).resolve().parents[1] / "transcribe.sh"), str(video)])
         self.assertTrue(kw["start_new_session"])
 
+    def test_post_process_passes_meeting(self):
+        video = self.dir / "v.mov"
+        video.write_text("v")
+        spawned = []
+        meeting = {"id": "abc-defg-hij_2026", "room": "abc-defg-hij"}
+        h.handle({"cmd": "post-process", "path": str(video), "meeting": meeting}, config_path=self.config,
+                 popen=lambda argv, **kw: spawned.append(argv))
+        self.assertEqual(spawned[0][2:4], ["--meeting-json", json.dumps(meeting)])
+
     def test_post_process_missing_file(self):
         resp = h.handle({"cmd": "post-process", "path": str(self.dir / "nope.mov")}, config_path=self.config,
                         popen=lambda *a, **k: self.fail("should not spawn"))
