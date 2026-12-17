@@ -142,6 +142,48 @@ esperado = "sha256=" + hmac.new(SEGREDO.encode(), corpo_bruto, hashlib.sha256).h
 assert hmac.compare_digest(esperado, request.headers["X-Meet-Signature"])
 ```
 
+## Serviço na nuvem
+
+Em vez de processar tudo no Mac, você pode usar o serviço em `https://meet.rocketcode.sh`: o Mac só
+envia o vídeo e o serviço extrai o áudio, detecta o idioma, transcreve, guarda os arquivos, gera os links
+e dispara os webhooks. O acesso é só por convite.
+
+1. **Convite.** Peça um convite ao dono do serviço. Ele gera um link de uso único, válido por 7 dias;
+   abra-o e crie sua conta.
+2. **Entrar.** Não há senha: em `/entrar` informe seu e-mail e abra o link que chegar (uso único, vale
+   15 min). A sessão dura 30 dias.
+3. **Chave de envio.** Em `https://meet.rocketcode.sh/chaves` crie uma chave. Ela aparece uma única vez;
+   copie na hora. Dá para ter várias e revogar qualquer uma.
+4. **Instalar.** Rode `./install.sh`: ele pergunta o endereço do serviço (vazio = só no Mac) e a chave
+   (não aparece enquanto você digita). Sem terminal, defina `MEET_CLOUD_URL` e `MEET_CLOUD_KEY` no ambiente.
+   Ou crie `~/.config/meet-obs-recorder/cloud.env` com permissão 600:
+
+   ```
+   MEET_CLOUD_URL=https://meet.rocketcode.sh
+   MEET_CLOUD_KEY=<sua chave>
+   ```
+
+   O instalador nunca sobrescreve um `cloud.env` existente e nunca mostra a chave. O endereço precisa ser
+   `https` (exceto `localhost`) e o arquivo precisa ter permissão 600, senão é recusado.
+
+**O que muda enquanto o `cloud.env` existir**
+
+- O `webhooks.json` e o `stt.env` locais são **ignorados** (o log avisa). Webhooks, idioma e armazenamento
+  passam a ser configurados no painel do serviço; a transcrição usa o serviço de STT do servidor.
+- O Mac envia o vídeo em partes de 64 MB, retomável. O arquivo local nunca é apagado.
+- Os eventos têm o mesmo formato do PR #5, mas `files.video.path` é o caminho original no Mac,
+  `audio.path` e `transcript.path` são `null`, e todo `url` é um link do serviço
+  (`https://meet.rocketcode.sh/d/<token>`, válido por 7 dias).
+- Se o serviço estiver fora do ar, os eventos ficam numa caixa de saída em
+  `~/Library/Application Support/meet-obs-recorder/outbox/` e são reenviados depois; os que passam de
+  7 dias são descartados.
+
+**Privacidade.** Os vídeos, áudios e transcrições ficam no armazenamento do serviço até você apagar a
+reunião no painel. Você só enxerga os seus.
+
+**Voltar ao modo local.** Apague `~/.config/meet-obs-recorder/cloud.env`. Volta o comportamento descrito
+acima (`stt.env` e `webhooks.json`).
+
 ## Requisitos
 
 macOS, Google Chrome, OBS 28+ (testado com 33), `python3`, `node` e `ffmpeg` (Homebrew).
