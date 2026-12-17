@@ -154,6 +154,55 @@ class HostTest(unittest.TestCase):
         self.assertEqual(resp, {"ok": True})
         self.assertEqual(spawned, [("meeting.started", {"x": 1})])
 
+    def test_cloud_config_routes_emit_and_post_process(self):
+        video = self.dir / "v.mov"
+        video.write_text("v")
+        cfg = {"url": "https://meet.example.com", "key": "mk_secret"}
+        cloud_calls, logs = [], []
+        kw = dict(config_path=self.config, load_cloud=lambda: cfg, log=logs.append,
+                  spawn_cloud=lambda kind, args, stdin: cloud_calls.append((kind, args, stdin)),
+                  popen=lambda *a, **k: self.fail("transcribe.sh não deve rodar"),
+                  spawn_emit=lambda *a: self.fail("webhooks locais ignorados"))
+        meeting = {"id": "m1", "room": "abc-defg-hij"}
+        self.assertEqual(h.handle({"cmd": "emit", "event": "meeting.started", "data": {"x": 1}}, **kw), {"ok": True})
+        self.assertEqual(h.handle({"cmd": "post-process", "path": str(video), "meeting": meeting}, **kw), {"ok": True})
+        self.assertEqual(h.handle({"cmd": "cloud-flush"}, **kw), {"ok": True})
+        self.assertEqual(cloud_calls, [
+            ("event", ["meeting.started"], json.dumps({"x": 1})),
+            ("upload", [str(video), "--meeting-json", json.dumps(meeting)], None),
+            ("flush", [], None),
+        ])
+        self.assertNotIn("mk_secret", json.dumps(cloud_calls))
+        self.assertEqual([m for m in logs if "cloud.env presente" in m],
+                         ["cloud.env presente: webhooks.json e stt.env locais ignorados"] * 3)
+
+    def test_cloud_post_process_missing_file(self):
+        resp = h.handle({"cmd": "post-process", "path": str(self.dir / "nope.mov")}, config_path=self.config,
+                        load_cloud=lambda: {"url": "https://x.example", "key": "k"}, log=lambda m: None,
+                        spawn_cloud=lambda *a: self.fail("should not spawn"))
+        self.assertFalse(resp["ok"])
+
+    def test_cloud_config_error_is_reported_without_key(self):
+        def bad():
+            raise h.cloud.ConfigError("cloud.env legível por outros")
+        resp = h.handle({"cmd": "emit", "event": "x", "data": {}}, config_path=self.config, load_cloud=bad)
+        self.assertEqual(resp, {"ok": False, "error": "cloud.env legível por outros"})
+
+    def test_without_cloud_config_unchanged(self):
+        video = self.dir / "2026-12-17 14-03 Meet abc-defg-hij.mov"
+        video.write_text("v")
+        popen_calls, emits, spawn_calls = [], [], []
+        kw = dict(config_path=self.config, load_cloud=lambda: None,
+                  spawn_cloud=lambda *a: spawn_calls.append(a),
+                  popen=lambda argv, **k: popen_calls.append(argv),
+                  spawn_emit=lambda e, d: emits.append((e, d)))
+        self.assertEqual(h.handle({"cmd": "emit", "event": "meeting.started", "data": {"x": 1}}, **kw), {"ok": True})
+        self.assertEqual(h.handle({"cmd": "post-process", "path": str(video)}, **kw), {"ok": True})
+        self.assertEqual(h.handle({"cmd": "cloud-flush"}, **kw), {"ok": True})
+        self.assertEqual(emits, [("meeting.started", {"x": 1})])
+        self.assertEqual(popen_calls, [[str(Path(h.__file__).resolve().parents[1] / "transcribe.sh"), str(video)]])
+        self.assertEqual(spawn_calls, [])
+
     def test_unknown_command(self):
         resp = h.handle({"cmd": "format-disk"}, config_path=self.config)
         self.assertFalse(resp["ok"])

@@ -5,6 +5,8 @@ import { createRecorder } from './recorder.js';
 
 const SNAPSHOT_KEY = 'recorder';
 
+const host = createHostBridge();
+
 const notify = (message) =>
   chrome.notifications.create({ type: 'basic', iconUrl: chrome.runtime.getURL('icons/icon128.png'), title: 'Gravação do Meet', message });
 
@@ -12,7 +14,7 @@ const notify = (message) =>
 const ready = chrome.storage.session.get(SNAPSHOT_KEY).then((stored) =>
   createRecorder({
     obs: createObsClient(),
-    host: createHostBridge(),
+    host,
     notify,
     snapshot: stored[SNAPSHOT_KEY] ?? null,
     saveSnapshot: (snapshot) => chrome.storage.session.set({ [SNAPSHOT_KEY]: snapshot }),
@@ -38,4 +40,12 @@ chrome.tabs.onUpdated.addListener((tabId, change) => {
 chrome.alarms.create('check-timeouts', { periodInMinutes: 1 });
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === 'check-timeouts') ready.then((rec) => rec.checkTimeouts());
+});
+
+// Reenvia eventos pendentes e retoma envios para a nuvem (sem cloud.env o ajudante não faz nada).
+const cloudFlush = () => host.cloudFlush().catch(() => {});
+chrome.alarms.create('cloud-flush', { periodInMinutes: 10 });
+chrome.runtime.onStartup.addListener(cloudFlush);
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === 'cloud-flush') cloudFlush();
 });
