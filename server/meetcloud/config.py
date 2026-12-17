@@ -5,7 +5,7 @@ REQUIRED = (
     "S3_ENDPOINT", "S3_BUCKET", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY",
     "STT_URL", "STT_MODEL", "STT_API_KEY", "TMP_DIR",
 )
-_BOOLS = ("SECURE_COOKIES", "MAIL_DRY_RUN")
+_BOOLS = ("SECURE_COOKIES", "MAIL_DRY_RUN", "ALLOW_PRIVATE_WEBHOOKS_FOR_TESTS")
 _TRUE = {"1", "true", "yes", "on"}
 
 
@@ -29,6 +29,7 @@ class Settings:
     S3_ADDRESSING: str = "path"
     SECURE_COOKIES: bool = True
     MAIL_DRY_RUN: bool = False
+    ALLOW_PRIVATE_WEBHOOKS_FOR_TESTS: bool = False
 
     @classmethod
     def from_env(cls, env):
@@ -46,6 +47,8 @@ class Settings:
                 values[name] = env[name].strip().lower() in _TRUE
         if values.get("MAIL_DRY_RUN") and values["BASE_URL"].lower().startswith("https://"):
             raise SystemExit("MAIL_DRY_RUN não pode ser usado com BASE_URL https:// (só para testes locais)")
+        if values.get("ALLOW_PRIVATE_WEBHOOKS_FOR_TESTS") and values["BASE_URL"].lower().startswith("https://"):
+            raise SystemExit("ALLOW_PRIVATE_WEBHOOKS_FOR_TESTS não pode ser usado com BASE_URL https:// (só para testes locais)")
         return cls(**values)
 
     @property

@@ -104,6 +104,9 @@ MIGRATIONS = [
     """
     ALTER TABLE login_tokens ADD COLUMN invite_id INTEGER REFERENCES invites(id)
     """,
+    """
+    CREATE INDEX deliveries_due_idx ON deliveries(status, next_at)
+    """,
 ]
 
 
