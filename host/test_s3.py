@@ -242,8 +242,9 @@ class ObjectTest(unittest.TestCase):
 
     def test_get_object_missing_raises_and_closes(self):
         conn = scripted(404, b"<Error>NoSuchKey</Error>")
-        with self.assertRaisesRegex(s3.S3Error, "HTTP 404"):
+        with self.assertRaisesRegex(s3.S3Error, "HTTP 404") as ctx:
             s3.get_object(MINIO, "k", now=NOW, connect=conn)
+        self.assertEqual(ctx.exception.status, 404)
         self.assertTrue(FakeConnection.instances[0].closed)
 
     def test_delete_object(self):

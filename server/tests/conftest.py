@@ -109,7 +109,7 @@ class FakeS3:
 
     def get_object(self, storage, key, *, range_header=None, now=None, connect=None, timeout=60):
         if key not in self.objects:
-            raise self.S3Error("HTTP 404: NoSuchKey")
+            raise self.S3Error("HTTP 404: NoSuchKey", 404)
         data = self.objects[key]
         total = len(data)
         headers = {"content-length": str(total), "accept-ranges": "bytes"}
@@ -119,7 +119,7 @@ class FakeS3:
         if range_header:
             match = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header.strip())
             if not match or not (match.group(1) or match.group(2)):
-                raise self.S3Error("HTTP 416: InvalidRange")
+                raise self.S3Error("HTTP 416: InvalidRange", 416)
             if match.group(1):
                 start = int(match.group(1))
                 end = int(match.group(2)) if match.group(2) else total - 1
@@ -127,7 +127,9 @@ class FakeS3:
                 start, end = max(total - int(match.group(2)), 0), total - 1
             end = min(end, total - 1)
             if start >= total or start > end:
-                raise self.S3Error("HTTP 416: InvalidRange")
+                error = self.S3Error("HTTP 416: InvalidRange", 416)
+                error.headers = {"content-range": f"bytes */{total}"}
+                raise error
             data = data[start:end + 1]
             status = 206
             headers["content-range"] = f"bytes {start}-{end}/{total}"

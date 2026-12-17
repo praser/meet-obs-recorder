@@ -14,7 +14,10 @@ UNSIGNED = "UNSIGNED-PAYLOAD"
 
 
 class S3Error(Exception):
-    pass
+    def __init__(self, message="", status=None):
+        super().__init__(message)
+        self.status = status
+        self.headers = {}
 
 
 def _enc(value, safe="-_.~"):
@@ -138,7 +141,7 @@ def _request(storage, method, key, *, query=None, headers=None, body=None, size=
 
 
 def _error(status, body):
-    return S3Error(f"HTTP {status}: {body[:300].decode('utf-8', 'replace')}")
+    return S3Error(f"HTTP {status}: {body[:300].decode('utf-8', 'replace')}", status)
 
 
 def _call(storage, method, key, *, ok=None, **kwargs):
@@ -187,7 +190,7 @@ def complete_multipart(storage, key, upload_id, parts, *, now=None, connect=None
     _, _, body = _call(storage, "POST", key, query={"uploadId": upload_id}, body=payload, size=len(payload),
                        headers={"Content-Type": "application/xml"}, now=now, connect=connect, timeout=timeout)
     if b"<Error>" in body:  # S3 may answer 200 and fail in the body
-        raise S3Error(f"HTTP 200: {body[:300].decode('utf-8', 'replace')}")
+        raise S3Error(f"HTTP 200: {body[:300].decode('utf-8', 'replace')}", 200)
 
 
 def abort_multipart(storage, key, upload_id, *, now=None, connect=None, timeout=60):
@@ -222,7 +225,9 @@ def get_object(storage, key, *, range_header=None, now=None, connect=None, timeo
     conn, resp = _request(storage, "GET", key, headers=headers, now=now, connect=connect, timeout=timeout)
     if not 200 <= resp.status < 300:
         try:
-            raise _error(resp.status, resp.read())
+            error = _error(resp.status, resp.read())
+            error.headers = {k.lower(): v for k, v in resp.getheaders()}
+            raise error
         finally:
             conn.close()
     return S3Response(conn, resp)

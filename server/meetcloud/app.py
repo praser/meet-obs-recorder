@@ -10,7 +10,7 @@ from fastapi.responses import PlainTextResponse
 from fastapi.templating import Jinja2Templates
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from meetcloud import api, auth, config, db, mail
+from meetcloud import api, auth, config, db, links, mail
 
 
 _TOKEN_PATH = re.compile(r"(/(?:entrar|convite|d)/)[^/?#\s\"]+")
@@ -68,6 +68,7 @@ def create_app(settings, *, conn_factory, s3, mailer, clock=time.time):
 
     app.include_router(auth.router)
     app.include_router(api.router)
+    app.include_router(links.router)
     return app
 
 
