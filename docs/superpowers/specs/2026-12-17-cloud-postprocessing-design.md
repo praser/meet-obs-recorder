@@ -69,7 +69,7 @@ Anti-objetivos
 - Speaches compartilha a GPU com outros guests: **uma transcrição por vez**.
 - pve1: RAM disputada (`homelab/hosts/pve1/guest-memory.txt`); `local-lvm` recusa guests acima de 80%.
   Os arquivos ficam no SeaweedFS (NAS, ~6,6 TB livres), não no disco do CT.
-- Resend Free: 100 e-mails/dia, 3.000/mês; domínio `praser.nl` precisa de registros DNS de verificação
+- Resend Free: 100 e-mails/dia, 3.000/mês; domínio `rocketcode.sh` precisa de registros DNS de verificação
   (SPF/DKIM) no Cloudflare, criados pelo dono.
 - Ajudante local roda com o Python 3.9 do sistema quando o Homebrew não existe: o cliente continua só com
   biblioteca padrão.
@@ -137,9 +137,11 @@ Anti-objetivos
 - CT novo no pve1 (Debian 13, sem privilégio), no molde de `homelab/hosts/n8n/`: `pct-create.sh`,
   `setup-ct.sh`, `docker-compose.yml`; IP fixo; núcleos fora dos do Wolf
   (`homelab/hosts/pve1/cpu-pinning.txt`); entrada em `guest-memory.txt` e no backup (`jobs.cfg`).
-- Hostname público `meet.praser.nl` pelo túnel do CT 108, **sem Cloudflare Access** (o envio do Mac usa a
-  chave; o painel usa o login próprio). Rota local equivalente no edge/AdGuard seguindo
-  `homelab/stacks/edge/proxy-hosts.README.md`.
+- Hostname público **`meet.rocketcode.sh`** (decisão do dono, 17/12/2026) pelo túnel do CT 108, **sem
+  Cloudflare Access** (o envio do Mac usa a chave; o painel usa o login próprio). Fora de `praser.nl`, o
+  AdGuard não intercepta: de casa também passa pelo Cloudflare, como o n8n em `coletafacildf.com.br`
+  (`homelab/stacks/edge/proxy-hosts.README.md`) — sem rota local no edge.
+- E-mails saem de `meet@rocketcode.sh`.
 - Bucket e identidade do serviço no SeaweedFS; disco temporário do worker dimensionado para um vídeo de
   3 GB mais áudio.
 - Registros DNS do Resend no Cloudflare (dono).

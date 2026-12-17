@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Um serviço no homelab (`meet.praser.nl`) recebe os vídeos gravados nos Macs, faz todo o pós-processamento (áudio, idioma, transcrição, armazenamento, links, webhooks) e tem painel com contas por convite e login por link no e-mail.
+**Goal:** Um serviço no homelab (`meet.rocketcode.sh`) recebe os vídeos gravados nos Macs, faz todo o pós-processamento (áudio, idioma, transcrição, armazenamento, links, webhooks) e tem painel com contas por convite e login por link no e-mail.
 
 **Architecture:** `server/` é uma app FastAPI (API + painel Jinja2) e um worker em processo separado, ambos sobre uma SQLite (WAL) e o bucket do serviço no SeaweedFS. O worker reaproveita `host/pipeline.py`, `host/s3.py`, `host/sse_to_text.py` e a lógica de `host/webhooks.py`. No Mac, `host/cloud.py` (só stdlib) envia o vídeo em partes de 64 MB, retomável, e manda eventos com caixa de saída em disco; sem `cloud.env` tudo segue como no PR #5. A infra (CT, túnel, rota local) vai no repositório `homelab`.
 
@@ -70,7 +70,7 @@
 **Files:** Create `server/pyproject.toml`, `server/meetcloud/__init__.py`, `config.py`, `db.py`, `crypto.py`, `server/tests/conftest.py`, `server/tests/test_db.py`; Modify `package.json` (`test:server`: `cd server && python3.12 -m pytest -q`; incluir em `test:all`).
 
 **Interfaces (produz):**
-- `config.Settings` (lido de env, sem defaults para segredos): `BASE_URL`, `DB_PATH`, `DATA_KEY` (Fernet), `LINK_KEY` (HMAC de downloads/tokens), `RESEND_API_KEY`, `MAIL_FROM` (`Meet <meet@praser.nl>`), `S3_*` (formato `storage` do `s3.py`), `STT_URL`, `STT_MODEL`, `STT_API_KEY`, `TMP_DIR`, `SECURE_COOKIES` (padrão true). `Settings.from_env(env) -> Settings`; ausência de obrigatório → `SystemExit` com o nome da variável.
+- `config.Settings` (lido de env, sem defaults para segredos): `BASE_URL`, `DB_PATH`, `DATA_KEY` (Fernet), `LINK_KEY` (HMAC de downloads/tokens), `RESEND_API_KEY`, `MAIL_FROM` (`Meet <meet@rocketcode.sh>`), `S3_*` (formato `storage` do `s3.py`), `STT_URL`, `STT_MODEL`, `STT_API_KEY`, `TMP_DIR`, `SECURE_COOKIES` (padrão true). `Settings.from_env(env) -> Settings`; ausência de obrigatório → `SystemExit` com o nome da variável.
 - `db.connect(path) -> sqlite3.Connection` (WAL, `foreign_keys=ON`, `row_factory=Row`), `db.migrate(conn)` idempotente com `PRAGMA user_version`.
 - Tabelas: `users(id, email UNIQUE COLLATE NOCASE, is_owner, active, language, created_at)`, `invites(id, token_hash, created_by, expires_at, used_at)`, `login_tokens(id, email, token_hash, expires_at, used_at)`, `sessions(id, user_id, token_hash, csrf, expires_at, revoked_at)`, `api_keys(id, user_id, key_hash, label, created_at, revoked_at)`, `rate_events(kind, subject, at)`, `meetings(id TEXT, user_id, room, url, mac_path, status, language, created_at, PK(user_id, id))`, `uploads(id, user_id, meeting_id, key, s3_upload_id, size, part_size, parts_json, status, updated_at)`, `jobs(id, user_id, meeting_id, status, attempts, error, updated_at)`, `webhooks(id, user_id, url, method, headers_enc, events_json, secret_enc)`, `deliveries(id, user_id, webhook_id, event, body, attempts, next_at, status)`.
 - `crypto.seal(key, text) -> str`, `crypto.open_(key, token) -> str`; `crypto.token() -> str` (32 bytes urlsafe); `crypto.hash_token(t) -> str` (SHA-256 hex).
@@ -229,13 +229,13 @@
 
 ### Task 11: Empacotamento e infra no homelab
 
-**Files:** Create `server/Dockerfile`, `server/docker-compose.yml`, `server/.env.example`; no `homelab` (worktree a partir de `main`, branch `feat/meet-cloud`): `hosts/meet-cloud/{pct-create.sh,setup-ct.sh,docker-compose.yml,README.md}`, Modify `hosts/pve1/guest-memory.txt`, `hosts/pve1/cpu-pinning.txt`, `hosts/pve1/jobs.cfg`, `stacks/edge/proxy-hosts.json` e `proxy-hosts.README.md`
+**Files:** Create `server/Dockerfile`, `server/docker-compose.yml`, `server/.env.example`; no `homelab` (worktree a partir de `main`, branch `feat/meet-cloud`): `hosts/meet-cloud/{pct-create.sh,setup-ct.sh,docker-compose.yml,README.md}`, Modify `hosts/pve1/guest-memory.txt`, `hosts/pve1/cpu-pinning.txt`, `hosts/pve1/jobs.cfg`, `stacks/edge/proxy-hosts.README.md`
 
 **Interfaces:**
 - Imagem: `python:3.12-slim` + `ffmpeg`; copia `host/` e `server/`; usuário sem root; dois serviços no compose: `web` (`uvicorn meetcloud.app:main --factory --host 0.0.0.0 --port 8080 --proxy-headers`, `--forwarded-allow-ips` = IP do edge e do cloudflared) e `worker` (`python -m meetcloud.worker`); volume `data` (SQLite) e `tmp` (≥ 10 GB); `.env` 600 ao lado do compose.
 - CT: próximo ID e IP livres (conferir `ssh pve1 pct list` e as reservas no roteador; seguir `hosts/n8n/pct-create.sh`), Debian 13, sem privilégio, `nesting=1,keyctl=1`, núcleos `0-3,8-11`, RAM 2048 MB, disco 24 GB no `local-lvm` (checar < 80% antes), `onboot`.
 - `setup-ct.sh` gera `DATA_KEY` e `LINK_KEY` **uma vez** (como o n8n faz com a chave dele); `RESEND_API_KEY` e `S3_*` ficam como placeholders para o dono.
-- Edge: `meet.praser.nl` → `http://<IP>:8080` no proxy local, `client_max_body_size 70m`, timeout de leitura ≥ 300 s; no túnel, hostname público `meet.praser.nl` (passo manual do dono no dashboard, documentado no README do host). **Sem** Cloudflare Access.
+- Túnel: hostname público `meet.rocketcode.sh` → `http://<IP>:8080` (passo manual do dono no dashboard, documentado no README do host; registrar na tabela de `proxy-hosts.README.md` como "não se aplica" ao AdGuard, igual ao n8n). Sem rota local no edge. **Sem** Cloudflare Access. Uvicorn com `--timeout-keep-alive` e leitura ≥ 300 s.
 - [ ] **Step 1:** `docker compose -f server/docker-compose.yml build` e subir local com `.env` de teste + SeaweedFS local + `MAIL_DRY_RUN=1` (T3). Expected: `/entrar` responde 200; worker loga "aguardando trabalhos".
 - [ ] **Step 2:** Teste ponta a ponta local: criar dono (CLI), login pelo link do log, gerar chave, `host/cloud.py upload` de um vídeo de teste com nome acentuado contra `http://127.0.0.1:8080`, receptor de webhook local com `ALLOW_PRIVATE_WEBHOOKS_FOR_TESTS=1` (T4). Expected: `processing.finished` com 3 links que baixam arquivos idênticos.
 - [ ] **Step 3:** Scripts do homelab escritos e revisados (sem executar contra o pve1 — criação do CT é ação do dono).
@@ -243,6 +243,6 @@
 
 ### Task 12: Entrega ao dono
 
-- [ ] Listar ao dono, em ordem, o que só ele faz: (1) SeaweedFS no ar → criar bucket `meet-cloud` e identidade do serviço (permissões só nesse bucket) e colocar no `.env`; (2) Resend: verificar `praser.nl` (3 registros DNS no Cloudflare) e criar a chave de API; (3) rodar `hosts/meet-cloud/pct-create.sh`; (4) publicar `meet.praser.nl` no túnel; (5) `python -m meetcloud.admin create-owner <email>`; (6) `./install.sh` no Mac com o endereço e a chave.
+- [ ] Listar ao dono, em ordem, o que só ele faz: (1) SeaweedFS no ar → criar bucket `meet-cloud` e identidade do serviço (permissões só nesse bucket) e colocar no `.env`; (2) Resend: verificar `rocketcode.sh` (registros DNS onde o domínio estiver) e criar a chave de API; (3) rodar `hosts/meet-cloud/pct-create.sh`; (4) publicar `meet.rocketcode.sh` no túnel; (5) `python -m meetcloud.admin create-owner <email>`; (6) `./install.sh` no Mac com o endereço e a chave.
 - [ ] Depois do dono: reunião real de ponta a ponta e um convite real.
 - [ ] PRs: `meet-obs-recorder` (`feat/cloud` → `main`, depois do PR #5) e `homelab` (`feat/meet-cloud` → `main`).
