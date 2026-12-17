@@ -19,7 +19,7 @@ com o mesmo nome, o áudio mono (`.m4a`) e a transcrição (`.txt`) feita em `st
 Para qualquer outro vídeo (gravação manual, download do Meet):
 
 ```bash
-./transcribe.sh "~/Downloads/arquivo.mp4"
+./transcribe.sh ~/Downloads/arquivo.mp4
 ```
 
 Outro servidor: `STT_URL=https://.../v1/audio/transcriptions ./transcribe.sh video.mp4`.
