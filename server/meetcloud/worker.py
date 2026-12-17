@@ -1,0 +1,260 @@
+"""Worker de pós-processamento: um job por vez (áudio, idioma, transcrição, bucket, eventos).
+
+Processo único e síncrono (`python -m meetcloud.worker`). É o único que chama `hooks.run_due`
+(numa thread própria com conexão própria): as entregas não são reivindicadas, dois chamadores
+entregariam duas vezes. Logs só com tipo de erro e ids, nunca URLs com segredo, chaves ou texto.
+"""
+import contextlib
+import logging
+import os
+import shutil
+import signal
+import threading
+import time
+from pathlib import Path
+
+import pipeline  # host/pipeline.py (no sys.path via meetcloud/__init__.py)
+
+from . import api, db, hooks
+from . import links as links_module
+
+log = logging.getLogger("meetcloud.worker")
+
+MAX_ATTEMPTS = 3
+POLL_SECONDS = 2
+CLEANUP_EVERY = 3600
+HOOKS_EVERY = 1
+CHUNK = 1 << 20
+
+
+@contextlib.contextmanager
+def _tx(conn):
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    conn.execute("COMMIT")
+
+
+def _at(now):
+    return int(now() if callable(now) else now)
+
+
+def _fail_job(conn, job_id, user_id, meeting_id, attempts, error, now):
+    """Conta a tentativa: volta à fila ou, na 3ª, encerra como failed (job e reunião)."""
+    final = attempts >= MAX_ATTEMPTS
+    with _tx(conn):
+        conn.execute("UPDATE jobs SET status=?, attempts=?, error=?, updated_at=? WHERE id=?",
+                     ("failed" if final else "queued", attempts, error, now, job_id))
+        conn.execute("UPDATE meetings SET status=? WHERE user_id=? AND id=?",
+                     ("failed" if final else "queued", user_id, meeting_id))
+
+
+def recover(conn, *, now):
+    """Na partida: job 'processing' de uma queda volta à fila contando uma tentativa (nunca fica preso)."""
+    for row in conn.execute("SELECT * FROM jobs WHERE status='processing'").fetchall():
+        _fail_job(conn, row["id"], row["user_id"], row["meeting_id"], row["attempts"] + 1,
+                  "interrompido por reinício do worker", _at(now))
+
+
+def claim(conn, *, now):
+    """Pega atomicamente o job `queued` mais antigo e o marca 'processing'; None se não há."""
+    with _tx(conn):
+        job = conn.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY id LIMIT 1").fetchone()
+        if job is None:
+            return None
+        conn.execute("UPDATE jobs SET status='processing', updated_at=? WHERE id=?", (_at(now), job["id"]))
+        conn.execute("UPDATE meetings SET status='processing' WHERE user_id=? AND id=?",
+                     (job["user_id"], job["meeting_id"]))
+        return conn.execute("SELECT * FROM jobs WHERE id=?", (job["id"],)).fetchone()
+
+
+class _Stage(Exception):
+    """Falha numa etapa; carrega o evento *.failed a emitir e (opcional) o arquivo de upload."""
+
+    def __init__(self, event, message, extra=None):
+        super().__init__(message)
+        self.event, self.message, self.extra = event, message, extra or {}
+
+
+def _download(s3, storage, key, target):
+    resp = s3.get_object(storage, key)
+    try:
+        with open(target, "wb") as out:
+            for chunk in resp.iter(CHUNK):
+                out.write(chunk)
+    finally:
+        resp.close()
+
+
+def process(conn, settings, job, *, s3, steps, links, now):
+    """Processa um job já reivindicado. Nunca levanta por falha de etapa: conta a tentativa."""
+    user_id, meeting_id = job["user_id"], job["meeting_id"]
+    meeting = conn.execute("SELECT * FROM meetings WHERE user_id=? AND id=?", (user_id, meeting_id)).fetchone()
+    user = conn.execute("SELECT language FROM users WHERE id=?", (user_id,)).fetchone()
+    if meeting is None or user is None:
+        return  # reunião apagada no meio do caminho (o job some junto)
+    video_key = links_module.object_key(conn, user_id, meeting_id, "video")
+    work = Path(settings.TMP_DIR) / str(job["id"])
+    storage = settings.storage
+    files = {"video": {"path": meeting["mac_path"], "url": None},
+             "audio": {"path": None, "url": None}, "transcript": {"path": None, "url": None}}
+    info = {"id": meeting_id, "room": meeting["room"], "url": meeting["url"]}
+    transcription = {"language": None, "model": settings.STT_MODEL}
+
+    def fire(event, **extra):
+        data = {"meeting": dict(info), "files": {k: dict(v) for k, v in files.items()}, **extra}
+        hooks.emit(conn, user_id, event, data, now=_at(now))
+
+    try:
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir(parents=True)
+        video, audio = str(work / "video"), str(work / "audio.m4a")
+        transcript, part = work / "transcript.txt", str(work / "transcript.txt.part")
+        if video_key is None:
+            raise _Stage("audio_extraction.failed", "vídeo não encontrado")
+        files["video"]["url"] = links.make(user_id, video_key, now=_at(now))
+        fire("audio_extraction.started")
+        try:
+            _download(s3, storage, video_key, video)
+            steps.extract_audio(video, audio)
+        except Exception as error:
+            raise _Stage("audio_extraction.failed", "falha ao extrair o áudio") from error
+        fire("audio_extraction.finished")
+
+        fire("transcription.started")
+        try:
+            fixed = pipeline.language_code(user["language"])
+            language = fixed or pipeline.language_code(steps.detect_language(audio))
+            transcription["language"] = language
+            steps.transcribe(audio, part, language if fixed else pipeline.api_language(language))
+            os.replace(part, transcript)
+        except Exception as error:
+            raise _Stage("transcription.failed", "falha na transcrição") from error
+        fire("transcription.finished", transcription=dict(transcription))
+
+        for kind, source in (("audio", audio), ("transcript", str(transcript))):
+            key = links_module.derived_key(video_key, kind)
+            fire("upload.started", upload={"file": kind})
+            try:
+                s3.put_object(storage, key, source, content_type=links_module.FIXED_TYPE[kind])
+            except Exception as error:
+                raise _Stage("upload.failed", "falha ao gravar no armazenamento", {"upload": {"file": kind}}) from error
+            files[kind]["url"] = links.make(user_id, key, now=_at(now))
+            fire("upload.finished", upload={"file": kind})
+
+        with _tx(conn):
+            conn.execute("UPDATE meetings SET status='done', language=? WHERE user_id=? AND id=?",
+                         (transcription["language"] or "", user_id, meeting_id))
+            conn.execute("UPDATE jobs SET status='done', error=NULL, updated_at=? WHERE id=?",
+                         (_at(now), job["id"]))
+            fire("processing.finished", transcription=dict(transcription))
+    except Exception as error:
+        stage = error if isinstance(error, _Stage) else None
+        cause = (stage.__cause__ or stage) if stage else error
+        log.warning("job %s falhou (%s)", job["id"], type(cause).__name__)
+        if stage is not None:
+            with contextlib.suppress(Exception):
+                fire(stage.event, error={"message": stage.message}, **stage.extra)
+        _fail_job(conn, job["id"], user_id, meeting_id, job["attempts"] + 1,
+                  type(cause).__name__, _at(now))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def run_once(conn, settings, *, s3, steps, links, now):
+    job = claim(conn, now=now)
+    if job is None:
+        return False
+    process(conn, settings, job, s3=s3, steps=steps, links=links, now=now)
+    return True
+
+
+class State:
+    def __init__(self):
+        self.last_cleanup = None
+
+
+def tick(conn, settings, state, *, s3, steps, links, now, cleanup=None):
+    """Uma iteração: limpeza se passou 1 h, depois no máximo um job. Devolve se processou algum."""
+    cleanup = cleanup or api.cleanup_stale_uploads
+    t = _at(now)
+    if state.last_cleanup is None or t - state.last_cleanup >= CLEANUP_EVERY:
+        state.last_cleanup = t
+        try:
+            cleanup(conn, s3, now=t, storage=settings.storage)
+        except Exception as error:
+            log.warning("limpeza de envios falhou (%s)", type(error).__name__)
+    return run_once(conn, settings, s3=s3, steps=steps, links=links, now=now)
+
+
+def hooks_pump(settings, stop, *, clock=time.time, run_due=hooks.run_due):
+    """Única chamadora de run_due: laço de 1 s com conexão própria."""
+    conn = db.connect(settings.DB_PATH)
+    try:
+        while not stop.is_set():
+            try:
+                run_due(conn, settings, now=int(clock()))
+            except Exception as error:
+                log.warning("entrega de webhooks falhou (%s)", type(error).__name__)
+            stop.wait(HOOKS_EVERY)
+    finally:
+        conn.close()
+
+
+def _stt(settings):
+    return {"STT_URL": settings.STT_URL, "STT_MODEL": settings.STT_MODEL,
+            "STT_API_KEY": settings.STT_API_KEY, "STT_STREAM": "true", "STT_LANGUAGE": ""}
+
+
+def loop(settings, *, clock=time.time, sleep=time.sleep, stop=None, s3=None, steps=None, links=None,
+         start_hooks=True):
+    import s3 as s3_module  # host/s3.py
+
+    s3 = s3 or s3_module
+    steps = steps or pipeline.Steps(_stt(settings), None, lambda message: None)
+    links = links or links_module.Links(settings)
+    stop = stop or threading.Event()
+    conn = db.connect(settings.DB_PATH)
+    db.migrate(conn)
+    os.makedirs(settings.TMP_DIR, exist_ok=True)
+    for leftover in Path(settings.TMP_DIR).iterdir():  # sobras de uma queda
+        shutil.rmtree(leftover, ignore_errors=True)
+    recover(conn, now=clock)
+    pump = None
+    if start_hooks:
+        pump = threading.Thread(target=hooks_pump, args=(settings, stop), kwargs={"clock": clock},
+                                name="hooks", daemon=True)
+        pump.start()
+    state = State()
+    try:
+        while not stop.is_set():
+            try:
+                busy = tick(conn, settings, state, s3=s3, steps=steps, links=links, now=clock)
+            except Exception as error:
+                log.error("iteração falhou (%s)", type(error).__name__)
+                busy = False
+            if not busy:
+                sleep(POLL_SECONDS)
+    finally:
+        stop.set()
+        if pump is not None:
+            pump.join(timeout=5)
+        conn.close()
+
+
+def main():
+    from .config import Settings
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+    settings = Settings.from_env(os.environ)
+    stop = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stop.set())
+    loop(settings, stop=stop)
+
+
+if __name__ == "__main__":
+    main()

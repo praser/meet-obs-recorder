@@ -107,6 +107,9 @@ MIGRATIONS = [
     """
     CREATE INDEX deliveries_due_idx ON deliveries(status, next_at)
     """,
+    """
+    CREATE INDEX jobs_status_idx ON jobs(status)
+    """,
 ]
 
 

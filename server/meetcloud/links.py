@@ -23,7 +23,7 @@ log = logging.getLogger("meetcloud.links")
 LINK_TTL = 7 * 86400
 KINDS = ("video", "audio", "transcript")
 _SUFFIX = {"audio": ".m4a", "transcript": ".txt"}
-_FIXED_TYPE = {"audio": "audio/mp4", "transcript": "text/plain; charset=utf-8"}
+FIXED_TYPE = {"audio": "audio/mp4", "transcript": "text/plain; charset=utf-8"}
 _PASS_HEADERS = ("content-range", "content-length", "accept-ranges")
 
 router = APIRouter()
@@ -90,7 +90,12 @@ def object_key(conn, user_id, meeting_id, kind):
         return upload["key"]
     if kind not in _SUFFIX or meeting["status"] != "done":
         return None
-    directory, _, filename = upload["key"].rpartition("/")
+    return derived_key(upload["key"], kind)
+
+
+def derived_key(video_key, kind):
+    """Chave do áudio/transcrição: mesmo diretório e nome do vídeo com .m4a/.txt (regra única, usada pelo worker)."""
+    directory, _, filename = video_key.rpartition("/")
     stem = filename.rpartition(".")[0] or filename
     return f"{directory}/{stem}{_SUFFIX[kind]}"
 
@@ -131,7 +136,7 @@ async def _stream(request, key, kind):
         raise HTTPException(502) from None
     headers = {name: resp.headers[name] for name in _PASS_HEADERS if name in resp.headers}
     headers["Content-Disposition"] = _disposition(key.rpartition("/")[2])
-    content_type = _FIXED_TYPE.get(kind) or resp.headers.get("content-type") or "application/octet-stream"
+    content_type = FIXED_TYPE.get(kind) or resp.headers.get("content-type") or "application/octet-stream"
 
     async def body():
         try:
