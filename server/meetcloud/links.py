@@ -8,6 +8,7 @@ import base64
 import binascii
 import hashlib
 import hmac
+import http.client
 import logging
 from urllib.parse import quote
 
@@ -99,20 +100,34 @@ def _disposition(filename):
     return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(filename, safe='')}"
 
 
+class _ClosingStreamingResponse(StreamingResponse):
+    """Garante o close() da resposta do S3 mesmo se o envio falhar (cliente caiu) antes do gerador rodar."""
+
+    def __init__(self, s3_response, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._s3_response = s3_response
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await run_in_threadpool(self._s3_response.close)
+
+
 async def _stream(request, key, kind):
     s3 = request.app.state.s3
     storage = request.app.state.settings.storage
     range_header = request.headers.get("range")
     try:
         resp = await run_in_threadpool(lambda: s3.get_object(storage, key, range_header=range_header))
-    except s3.S3Error as exc:
-        status = getattr(exc, "status", None)
+    except (s3.S3Error, OSError, http.client.HTTPException) as exc:
+        status = getattr(exc, "status", None) if isinstance(exc, s3.S3Error) else None
         if status == 404:
             raise HTTPException(404) from None
         if status == 416:
             headers = {k: v for k, v in getattr(exc, "headers", {}).items() if k == "content-range"}
             return Response(status_code=416, headers=headers)
-        log.error("falha ao ler objeto do bucket (status %s)", status)
+        log.error("falha ao ler objeto do bucket (%s, status %s)", type(exc).__name__, status)
         raise HTTPException(502) from None
     headers = {name: resp.headers[name] for name in _PASS_HEADERS if name in resp.headers}
     headers["Content-Disposition"] = _disposition(key.rpartition("/")[2])
@@ -125,7 +140,8 @@ async def _stream(request, key, kind):
         finally:
             resp.close()
 
-    return StreamingResponse(body(), status_code=resp.status, headers=headers, media_type=content_type)
+    return _ClosingStreamingResponse(resp, body(), status_code=resp.status, headers=headers,
+                                     media_type=content_type)
 
 
 @router.get("/d/{token}")

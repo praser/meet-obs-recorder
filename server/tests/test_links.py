@@ -226,3 +226,54 @@ def test_object_key_single_source(conn, fake_s3):
     conn.execute("UPDATE meetings SET status='failed'")
     assert links.object_key(conn, uid, "m1", "audio") is None
     assert links.object_key(conn, uid, "m1", "video") == key
+
+
+def test_unreachable_storage_is_502_without_leaks(client, conn, fake_s3, lk, monkeypatch, caplog):
+    uid = add_user(conn, "a@x.com")
+    key = add_meeting(conn, fake_s3, uid)
+    path = lk.make(uid, key, now=NOW).replace("http://testserver", "")
+    import http.client
+    for exc in (ConnectionRefusedError("s3.test:9000 recusou"), http.client.RemoteDisconnected("s3.test")):
+        def boom(*a, **k):
+            raise exc
+        monkeypatch.setattr(fake_s3, "get_object", boom)
+        caplog.clear()
+        r = client.get(path)
+        assert r.status_code == 502
+        assert "s3.test" not in r.text and "s3.test" not in caplog.text and key not in caplog.text
+
+
+@pytest.mark.parametrize("fail_on", ["http.response.start", "http.response.body"])
+def test_s3_response_closed_when_send_fails(settings, conn, fake_s3, lk, clock, monkeypatch, fail_on):
+    import asyncio
+    uid = add_user(conn, "a@x.com")
+    key = add_meeting(conn, fake_s3, uid)
+    path = lk.make(uid, key, now=NOW).replace("http://testserver", "")
+    closed = []
+    real_get = fake_s3.get_object
+
+    def tracking(*a, **k):
+        resp = real_get(*a, **k)
+        original = resp.close
+        resp.close = lambda: (closed.append(1), original())[1]
+        return resp
+    monkeypatch.setattr(fake_s3, "get_object", tracking)
+    app = create_app(settings, conn_factory=lambda: db.connect(settings.DB_PATH), s3=fake_s3,
+                     mailer=None, clock=clock)
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET",
+             "path": path, "raw_path": path.encode(), "query_string": b"", "headers": [],
+             "server": ("testserver", 80), "client": ("1.2.3.4", 1), "scheme": "http"}
+
+    async def receive():
+        await asyncio.sleep(3600)
+
+    async def send(message):
+        if message["type"] == fail_on:
+            raise OSError("cliente foi embora")
+
+    async def drive():
+        with pytest.raises(OSError):
+            await app(scope, receive, send)
+        return list(closed)  # antes de o laço encerrar (sem ajuda de GC de gerador)
+
+    assert asyncio.run(drive())
