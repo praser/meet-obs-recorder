@@ -1,3 +1,4 @@
+import asyncio
 import json
 import threading
 
@@ -197,6 +198,8 @@ def test_bad_filename_400(client, alice, filename):
 @pytest.mark.parametrize("over", [
     {"size": 0}, {"size": -1}, {"size": "10"}, {"size": True}, {"size": 1.5},
     {"meeting": {"id": ""}}, {"meeting": {"id": "a/b"}}, {"meeting": {"id": "x" * 201}},
+    {"meeting": {"id": "."}}, {"meeting": {"id": ".."}}, {"meeting": {"id": "a\\b"}},
+    {"meeting": {"id": " abc"}}, {"meeting": {"id": "abc "}}, {"meeting": {"id": "a\x00b"}},
     {"meeting": {"id": 5}}, {"meeting": "abc"}, {"mac_path": 5},
 ])
 def test_bad_fields_400(client, alice, over):
@@ -245,13 +248,13 @@ def test_stale_upload_aborted_after_7_days(client, conn, alice, fake_s3):
     day = 86400
     conn.execute("UPDATE uploads SET updated_at=?", (NOW - 7 * day - 1,))
     fresh = start(client, filename="new.mov")["upload_id"]
-    api.cleanup_stale_uploads(conn, fake_s3, now=NOW)
+    api.cleanup_stale_uploads(conn, fake_s3, now=NOW, storage={})
     assert conn.execute("SELECT status FROM uploads WHERE id=?", (old,)).fetchone()[0] == "aborted"
     assert conn.execute("SELECT status FROM uploads WHERE id=?", (fresh,)).fetchone()[0] == "open"
     assert len(fake_s3.multiparts) == 1
     assert put(client, old, 2, b"bbbbbbbb").status_code == 409
     # idempotente
-    api.cleanup_stale_uploads(conn, fake_s3, now=NOW)
+    api.cleanup_stale_uploads(conn, fake_s3, now=NOW, storage={})
 
 
 def test_stale_cleanup_survives_s3_error(conn, alice, fake_s3):
@@ -262,7 +265,7 @@ def test_stale_cleanup_survives_s3_error(conn, alice, fake_s3):
     def boom(*a, **k):
         raise fake_s3.S3Error("HTTP 500")
     fake_s3.abort_multipart = boom
-    api.cleanup_stale_uploads(conn, fake_s3, now=NOW)
+    api.cleanup_stale_uploads(conn, fake_s3, now=NOW, storage={})
     assert conn.execute("SELECT status FROM uploads").fetchone()[0] == "open"  # tenta de novo depois
 
 
@@ -312,3 +315,110 @@ def test_s3_error_on_part_is_502_and_not_recorded(client, conn, alice, fake_s3):
     fake_s3.upload_part = boom
     assert put(client, uid, 1, b"12345678").status_code == 502
     assert client.get(f"/api/uploads/{uid}", headers=auth()).json()["parts"] == []
+
+
+def test_cleanup_requires_storage(conn, fake_s3):
+    with pytest.raises(TypeError):
+        api.cleanup_stale_uploads(conn, fake_s3, now=NOW)
+
+
+def test_restart_after_complete_returns_it_without_side_effects(client, conn, alice, fake_s3):
+    conn.execute("INSERT INTO webhooks(user_id, url) VALUES (?, 'https://h.example/x')", (alice,))
+    first = start(client)
+    uid = first["upload_id"]
+    for n, chunk in ((1, b"aaaaaaaa"), (2, b"bbbbbbbb"), (3, b"cccc")):
+        put(client, uid, n, chunk)
+    client.post(f"/api/uploads/{uid}/complete", headers=auth())
+    conn.execute("UPDATE meetings SET status='processing'")
+    before = fake_s3.objects.copy()
+    again = start(client)
+    assert again == {"upload_id": uid, "part_size": PART, "status": "complete", "parts": [1, 2, 3]}
+    assert conn.execute("SELECT status FROM meetings").fetchone()[0] == "processing"
+    assert conn.execute("SELECT count(*) FROM jobs").fetchone()[0] == 1
+    assert conn.execute("SELECT count(*) FROM uploads").fetchone()[0] == 1
+    assert conn.execute("SELECT count(*) FROM deliveries").fetchone()[0] == 2
+    assert fake_s3.objects == before and not fake_s3.multiparts
+
+
+# ---- ASGI cru: controla o corpo bloco a bloco ----
+
+async def asgi_put(app, path, chunks, *, length, key="key-a", stall=False):
+    headers = [(b"authorization", f"Bearer {key}".encode()), (b"content-length", str(length).encode())]
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "PUT", "path": path,
+             "raw_path": path.encode(), "query_string": b"", "headers": headers, "client": ("1.1.1.1", 1),
+             "server": ("testserver", 80), "scheme": "http", "root_path": ""}
+    messages = [{"type": "http.request", "body": c, "more_body": True} for c in chunks]
+    if not stall:
+        messages.append({"type": "http.request", "body": b"", "more_body": False})
+    never = asyncio.Event()
+
+    async def receive():
+        if messages:
+            return messages.pop(0)
+        await never.wait()
+        return {"type": "http.disconnect"}
+
+    out = {}
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            out["status"] = message["status"]
+
+    await app(scope, receive, send)
+    return out["status"]
+
+
+class TrackS3:
+    def __init__(self, inner):
+        self._inner = inner
+        self.finished = threading.Event()
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def upload_part(self, *args, **kw):
+        try:
+            return self._inner.upload_part(*args, **kw)
+        finally:
+            self.finished.set()
+
+
+def test_body_longer_than_content_length_400_and_thread_released(settings, conn, alice, fake_s3, clock):
+    s3 = TrackS3(fake_s3)
+    app = make_app(settings, s3, clock)
+    uid = start(TestClient(app))["upload_id"]
+    status = asyncio.run(asyncio.wait_for(
+        asgi_put(app, f"/api/uploads/{uid}/parts/1", [b"1234", b"5678", b"9999"], length=8), 10))
+    assert status == 400
+    assert s3.finished.wait(5), "a thread do s3 ficou presa"
+    assert conn.execute("SELECT parts_json FROM uploads").fetchone()[0] == "{}"
+
+
+def test_stalled_body_times_out_408_and_thread_released(settings, conn, alice, fake_s3, clock, monkeypatch):
+    monkeypatch.setattr(api, "PART_TIMEOUT", 0.3)
+    s3 = TrackS3(fake_s3)
+    app = make_app(settings, s3, clock)
+    uid = start(TestClient(app))["upload_id"]
+    status = asyncio.run(asyncio.wait_for(
+        asgi_put(app, f"/api/uploads/{uid}/parts/1", [b"1234"], length=8, stall=True), 10))
+    assert status == 408
+    assert s3.finished.wait(5), "a thread do s3 ficou presa"
+    assert conn.execute("SELECT parts_json FROM uploads").fetchone()[0] == "{}"
+
+
+def test_more_concurrent_parts_than_threads_does_not_wedge(settings, conn, alice, fake_s3, clock):
+    import anyio.to_thread
+
+    app = make_app(settings, fake_s3, clock)
+    uid = start(TestClient(app))["upload_id"]
+    jobs = 12
+
+    async def main():
+        anyio.to_thread.current_default_thread_limiter().total_tokens = 2
+        # blocos de 1 byte: a fila (4) enche e o alimentador tem de esperar sem usar thread
+        one_byte = [bytes([i]) for i in range(8)]
+        return await asyncio.gather(*[
+            asgi_put(app, f"/api/uploads/{uid}/parts/1", one_byte, length=8) for _ in range(jobs)])
+
+    statuses = asyncio.run(asyncio.wait_for(main(), 20))
+    assert statuses == [200] * jobs

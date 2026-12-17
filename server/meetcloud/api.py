@@ -24,6 +24,7 @@ log = logging.getLogger("meetcloud.api")
 PART_SIZE = 64 * 1024 * 1024
 MAX_PARTS = 10000
 STALE_AFTER = 7 * 86400
+PART_TIMEOUT = 300  # s, tempo total para receber uma parte
 CLIENT_EVENTS = {"meeting.started", "meeting.finished", "recording.started", "recording.finished",
                  "recording.failed"}
 
@@ -106,7 +107,7 @@ async def start_upload(request: Request, user=Depends(auth.api_user), conn=Depen
     if not isinstance(meeting, dict):
         raise _bad("meeting inválido")
     meeting_id = _text(meeting.get("id"), "meeting.id", required=True, limit=200)
-    if "/" in meeting_id:
+    if "/" in meeting_id or "\\" in meeting_id or meeting_id in (".", "..") or meeting_id != meeting_id.strip():
         raise _bad("meeting.id inválido")
     room = _text(meeting.get("room"), "meeting.room")
     url = _text(meeting.get("url"), "meeting.url")
@@ -118,6 +119,13 @@ async def start_upload(request: Request, user=Depends(auth.api_user), conn=Depen
                             "AND status='open'", (user["id"], meeting_id, key, size)).fetchone()
 
     existing = find_open()
+    if existing is None:
+        done = conn.execute("SELECT * FROM uploads WHERE user_id=? AND meeting_id=? AND key=? AND size=? "
+                            "AND status='complete' ORDER BY id DESC LIMIT 1",
+                            (user["id"], meeting_id, key, size)).fetchone()
+        if done is not None:  # reinício depois de completo: nada novo (sem multipart, job ou evento)
+            return {"upload_id": done["id"], "part_size": done["part_size"], "status": "complete",
+                    "parts": _status_of(done)}
     if existing is None:
         try:
             s3_upload_id = await run_in_threadpool(s3.create_multipart, settings.storage, key)
@@ -140,8 +148,9 @@ async def start_upload(request: Request, user=Depends(auth.api_user), conn=Depen
                     "VALUES (?,?,?,?,?,?,?)", (user["id"], meeting_id, key, s3_upload_id, size, PART_SIZE, now))
                 row = conn.execute("SELECT * FROM meetings WHERE user_id=? AND id=?", (user["id"], meeting_id)).fetchone()
                 hooks.emit(conn, user["id"], "upload.started", _upload_data(row), now=now)
-            return {"upload_id": cur.lastrowid, "part_size": PART_SIZE, "parts": []}
-    return {"upload_id": existing["id"], "part_size": existing["part_size"], "parts": _status_of(existing)}
+            return {"upload_id": cur.lastrowid, "part_size": PART_SIZE, "status": "open", "parts": []}
+    return {"upload_id": existing["id"], "part_size": existing["part_size"], "status": "open",
+            "parts": _status_of(existing)}
 
 
 _EOF = object()
@@ -157,20 +166,13 @@ class _BodyPipe:
         self.closed = threading.Event()
 
     async def feed(self, item):
-        try:
-            self._queue.put_nowait(item)
-            return
-        except queue.Full:
-            pass
-        await run_in_threadpool(self._put, item)
-
-    def _put(self, item):
+        """Só async (não usa thread do pool, que as leituras do s3 já ocupam): espera o consumidor abrir espaço."""
         while not self.closed.is_set():
             try:
-                self._queue.put(item, timeout=0.1)
+                self._queue.put_nowait(item)
                 return
             except queue.Full:
-                continue
+                await asyncio.sleep(0.005)
 
     def read(self, n):
         out = []
@@ -223,31 +225,43 @@ async def put_part(upload_id: int, n: int, request: Request, user=Depends(auth.a
     upload = asyncio.ensure_future(run_in_threadpool(s3.upload_part, settings.storage, row["key"], row["s3_upload_id"], n, pipe, expected))
     upload.add_done_callback(lambda _t: pipe.closed.set())
     received = 0
+    reached_end = overrun = disconnected = timed_out = False
     try:
-        async for chunk in request.stream():
-            received += len(chunk)
-            if received > expected or upload.done():
-                break
-            if chunk:
-                await pipe.feed(chunk)
-        else:
-            await pipe.feed(_EOF)
+        async with asyncio.timeout(PART_TIMEOUT):
+            async for chunk in request.stream():
+                received += len(chunk)
+                if received > expected:
+                    overrun = True
+                    break
+                if upload.done():
+                    break
+                if chunk:
+                    await pipe.feed(chunk)
+            else:
+                await pipe.feed(_EOF)
+                reached_end = True
+    except TimeoutError:
+        timed_out = True
     except ClientDisconnect:
-        pipe.closed.set()
-        with contextlib.suppress(BaseException):
-            await upload
-        raise _bad("conexão interrompida") from None
-    except BaseException:
-        pipe.closed.set()
-        raise
+        disconnected = True
+    finally:
+        if not reached_end:  # toda saída sem EOF solta a thread presa em read()
+            pipe.closed.set()
+    etag = None
     try:
         etag = await upload
     except s3.S3Error as error:
         log.warning("upload_part falhou: %s", error)
         raise HTTPException(502, "falha no armazenamento") from None
     except OSError:
-        raise _bad("corpo incompleto") from None
-    if received != expected:
+        pass
+    if timed_out:
+        raise HTTPException(408, "tempo esgotado recebendo a parte")
+    if disconnected:
+        raise _bad("conexão interrompida")
+    if overrun:
+        raise _bad("corpo maior que o Content-Length")
+    if etag is None or received != expected:
         raise _bad("corpo diferente do Content-Length")
 
     now = auth.now_of(request)
@@ -328,10 +342,10 @@ async def client_event(request: Request, user=Depends(auth.api_user), conn=Depen
     return {"ok": True}
 
 
-def cleanup_stale_uploads(conn, s3, *, now, storage=None):
+def cleanup_stale_uploads(conn, s3, *, now, storage):
     """Aborta no S3 os envios abertos parados há mais de 7 dias e os marca como 'aborted'.
 
-    `storage` é o dict de `settings.storage` (o worker passa; com o fake de testes pode ficar None).
+    `storage` (obrigatório) é o dict de `settings.storage`.
     Se o S3 falhar o envio continua 'open' e é tentado de novo na próxima passada."""
     rows = conn.execute("SELECT * FROM uploads WHERE status='open' AND updated_at < ?",
                         (now - STALE_AFTER,)).fetchall()
