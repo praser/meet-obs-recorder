@@ -242,6 +242,7 @@ def loop(settings, *, clock=time.time, sleep=time.sleep, stop=None, s3=None, ste
                                 name="hooks", daemon=True)
         pump.start()
     state = State()
+    log.info("aguardando trabalhos")
     try:
         while not stop.is_set():
             try:

@@ -2,3 +2,4 @@ __pycache__/
 host/meet-obs-host
 server/.venv/
 *.egg-info/
+server/.env

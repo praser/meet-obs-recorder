@@ -87,6 +87,8 @@ def _real_s3():
 def main():
     """Fábrica para `uvicorn meetcloud.app:main --factory`."""
     settings = config.Settings.from_env(os.environ)
+    # O uvicorn só configura os loggers dele: sem isto os logs `meetcloud.*` (ex.: MAIL_DRY_RUN) somem.
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     install_access_log_filter()
 
     def conn_factory():
