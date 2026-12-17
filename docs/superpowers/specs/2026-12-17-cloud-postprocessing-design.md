@@ -44,7 +44,7 @@ Anti-objetivos
 - **Os vídeos também são enviados** ao servidor.
 - **SeaweedFS:** está sendo criado em outra sessão. Este projeto assume que ele existe (testes usam um
   SeaweedFS em Docker local); **no fim, pedir ao dono para configurar** bucket e identidade do serviço.
-- **Endereços internos bloqueados para todos:** webhooks e S3 pessoal não podem apontar para endereços
+- **Endereços internos bloqueados para todos:** webhooks não podem apontar para endereços
   privados, loopback, link-local ou o próprio homelab — nem os do dono (o n8n é chamado pelo endereço
   público). Checado no cadastro **e** a cada envio, após resolver o DNS (evita troca de DNS entre a
   checagem e o envio); redirecionamentos não são seguidos.
@@ -105,15 +105,13 @@ Anti-objetivos
   com fila persistente, **um trabalho por vez**.
 - Trabalho = o pipeline do PR #5 adaptado: baixa o vídeo do SeaweedFS para disco temporário → extrai áudio
   mono → detecta idioma (amostra de 30 s) → transcreve no Speaches → grava áudio e transcrição no SeaweedFS
-  → dispara eventos. Mesmos eventos e payload: `audio_extraction.*`, `transcription.*`, `upload.*` (para o
-  S3 pessoal opcional), `processing.finished` com os três links e o idioma.
+  → dispara eventos. Mesmos eventos e payload: `audio_extraction.*`, `transcription.*`, `upload.*` (gravação de
+  áudio e transcrição no bucket do serviço; o `upload.*` do vídeo marca o envio vindo do Mac), `processing.finished` com os três links e o idioma.
 - Trabalho interrompido (reinício do CT) volta para a fila.
-- **Armazenamento:** um bucket do serviço no SeaweedFS, chave `u/<user_id>/<meeting_id>/<arquivo>`,
+- **Armazenamento: obrigatoriamente o do serviço** (decisão do dono, 17/12/2026). Não há opção de o
+  usuário trazer o próprio S3. Um bucket do serviço no SeaweedFS, chave `u/<user_id>/<meeting_id>/<arquivo>`,
   identidade S3 própria do serviço (nunca a admin). Os arquivos ficam **até o usuário apagar a reunião**
   no painel (call do Claude); apagar remove os objetos.
-- **S3 pessoal opcional** (call do Claude, vindo da proposta aceita): o usuário pode cadastrar o próprio S3;
-  o serviço copia os três arquivos para lá com o `s3.py` do PR #5 e os `url` dos webhooks passam a ser os
-  pré-assinados do S3 dele.
 - **Links de download:** `https://<host>/d/<token>`, token assinado (HMAC) com usuário, objeto e validade
   (7 dias); o serviço lê do SeaweedFS em streaming, com suporte a `Range` (vídeo). No painel, os downloads
   usam a sessão.
@@ -132,7 +130,7 @@ Anti-objetivos
 - **Chave de envio:** gerada no painel (mostrada uma vez), guardada só como hash; várias por usuário
   (um Mac cada), revogáveis.
 - Dono pode desativar uma conta (desativa sessões e chaves) e ver o espaço usado por usuário.
-- Segredos de webhook e credenciais S3 pessoais guardados **cifrados** no banco, com chave em `.env` 600.
+- Segredos de webhook guardados **cifrados** no banco, com chave em `.env` 600.
 
 ### Infra no homelab
 
@@ -155,9 +153,9 @@ Anti-objetivos
   na próxima vez que o ajudante rodar; descartados após 7 dias. Com `cloud.env` presente, o
   `webhooks.json` e o `stt.env` locais são **ignorados** (o ajudante avisa no log); não há migração automática.
 - **Configurações por usuário vs. do servidor:** URL e modelo do STT são do servidor (GPU única, um
-  trabalho por vez). Por usuário: idioma fixo opcional (vazio = detectar), webhooks, S3 pessoal.
+  trabalho por vez). Por usuário: idioma fixo opcional (vazio = detectar), webhooks.
 - **`files.*.path` nos webhooks do servidor:** `video.path` = caminho original no Mac (enviado no início
-  do upload); `audio.path` e `transcript.path` = `null`. Os `url` são os links do serviço (ou do S3 pessoal).
+  do upload); `audio.path` e `transcript.path` = `null`. Os `url` são sempre os links do serviço.
 - **Conta desativada:** dados mantidos; o dono pode apagá-los à parte no painel.
 
 ## Escolhas técnicas (calls do Claude)
@@ -165,7 +163,7 @@ Anti-objetivos
 - Código do serviço em `meet-obs-recorder/server/`; infra no repositório `homelab`.
 - Python 3.12, FastAPI, SQLite (WAL), páginas renderizadas no servidor (Jinja2), sem SPA; ffmpeg no
   container. Fila na própria SQLite.
-- Reaproveitar `host/s3.py`, `host/webhooks.py` e a lógica de `host/pipeline.py` (extraindo o que for
+- Reaproveitar `host/s3.py` (acesso do serviço ao SeaweedFS), `host/webhooks.py` e a lógica de `host/pipeline.py` (extraindo o que for
   comum para o servidor importar).
 - Cliente do Mac continua só com biblioteca padrão.
 
