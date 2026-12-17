@@ -1,3 +1,4 @@
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -175,6 +176,92 @@ class PipelineTest(unittest.TestCase):
         self.assertNotIn("OTHER", c)
         d = p.load_stt_config({}, Path(self.tmp.name) / "missing.env")
         self.assertEqual(d["STT_URL"], "https://stt.praser.nl/v1/audio/transcriptions")
+
+    # ---------- extra STT headers ----------
+
+    def test_parse_headers_valid(self):
+        self.assertEqual(p.parse_headers(""), {})
+        self.assertEqual(p.parse_headers("  "), {})
+        self.assertEqual(p.parse_headers('{"CF-Access-Client-Id": "id-1", "X-Y": "v"}'),
+                         {"CF-Access-Client-Id": "id-1", "X-Y": "v"})
+
+    def test_parse_headers_rejects_without_echoing_values(self):
+        bad = ['{"Host": "x"}', '{"content-LENGTH": "1"}', '{"Transfer-Encoding": "x"}', '{"connection": "x"}',
+               '{"Content-Type": "x"}', '{"authorization": "Bearer SEGREDO"}', '{"Bad Name": "SEGREDO"}',
+               '{"": "SEGREDO"}', '{"X": "a\\nb SEGREDO"}', '{"X": "a\\rb SEGREDO"}', '{"X": "a\\u0000b SEGREDO"}',
+               '{"X": 1}', '["SEGREDO"]', '{"X": "SEGREDO"', 'SEGREDO']
+        for text in bad:
+            with self.assertRaises(ValueError, msg=text) as ctx:
+                p.parse_headers(text)
+            self.assertNotIn("SEGREDO", str(ctx.exception), text)
+
+    def test_load_stt_config_headers_from_file_and_env(self):
+        cfg = Path(self.tmp.name) / "stt.env"
+        cfg.write_text('STT_HEADERS={"CF-Access-Client-Id": "id # 1", "CF-Access-Client-Secret": "s"}   # nota\n')
+        c = p.load_stt_config({}, cfg)
+        self.assertEqual(c["STT_HEADERS"], {"CF-Access-Client-Id": "id # 1", "CF-Access-Client-Secret": "s"})
+        c = p.load_stt_config({"STT_HEADERS": '{"A": "b"}'}, cfg)
+        self.assertEqual(c["STT_HEADERS"], {"A": "b"})
+        c = p.load_stt_config({}, Path(self.tmp.name) / "missing.env")
+        self.assertEqual(c["STT_HEADERS"], {})
+        cfg.write_text("STT_HEADERS='{\"A\": \"b\"}'\n")
+        self.assertEqual(p.load_stt_config({}, cfg)["STT_HEADERS"], {"A": "b"})
+
+    def test_load_stt_config_bad_headers_fails_clearly(self):
+        cfg = Path(self.tmp.name) / "stt.env"
+        cfg.write_text('STT_HEADERS={"Host": "SEGREDO"}\n')
+        with self.assertRaises(ValueError) as ctx:
+            p.load_stt_config({}, cfg)
+        self.assertIn("STT_HEADERS", str(ctx.exception))
+        self.assertNotIn("SEGREDO", str(ctx.exception))
+        with self.assertRaises(ValueError):
+            p.load_stt_config({"STT_HEADERS": "{ruim"}, Path(self.tmp.name) / "missing.env")
+
+    def test_header_file_has_key_and_extras_0600_not_in_argv(self):
+        import stat
+        stt = {**p.STT_DEFAULTS, "STT_API_KEY": "sk-segredo", "STT_HEADERS": {"CF-Access-Client-Id": "idv", "CF-Access-Client-Secret": "csv"}}
+        steps = p.Steps(stt, None, lambda m: None)
+        seen = {}
+
+        def fn(header_file):
+            seen["mode"] = stat.S_IMODE(os.stat(header_file).st_mode)
+            seen["text"] = Path(header_file).read_text()
+            seen["argv"] = steps._curl_args("/a.m4a", header_file)
+            seen["file"] = header_file
+        steps._with_auth(fn)
+        self.assertEqual(seen["mode"], 0o600)
+        self.assertEqual(seen["text"].splitlines(), ["Authorization: Bearer sk-segredo",
+                                                     "CF-Access-Client-Id: idv", "CF-Access-Client-Secret: csv"])
+        for secret in ("sk-segredo", "idv", "csv"):
+            self.assertNotIn(secret, " ".join(seen["argv"]))
+        self.assertIn(f"@{seen['file']}", seen["argv"])
+        self.assertFalse(os.path.exists(seen["file"]))
+
+    def test_header_file_created_with_only_extras_and_not_without_any(self):
+        steps = p.Steps({**p.STT_DEFAULTS, "STT_HEADERS": {"X-A": "1"}}, None, lambda m: None)
+        got = []
+        steps._with_auth(lambda h: got.append(Path(h).read_text()))
+        self.assertEqual(got, ["X-A: 1\n"])
+        none = []
+        p.Steps({**p.STT_DEFAULTS}, None, lambda m: None)._with_auth(none.append)
+        self.assertEqual(none, [None])
+
+    def test_steps_refuse_invalid_headers_without_echo(self):
+        steps = p.Steps({**p.STT_DEFAULTS, "STT_HEADERS": {"X": "a\nb SEGREDO"}}, None, lambda m: None)
+        with self.assertRaises(ValueError) as ctx:
+            steps._with_auth(lambda h: None)
+        self.assertNotIn("SEGREDO", str(ctx.exception))
+
+    def test_curl_args_resolve_and_proto(self):
+        steps = p.Steps({**p.STT_DEFAULTS, "STT_RESOLVE": "stt.example:443:[2001:db8::1]", "STT_PROTO": "=https"},
+                        None, lambda m: None)
+        args = steps._curl_args("/a.m4a", None)
+        self.assertEqual(args[args.index("--resolve") + 1], "stt.example:443:[2001:db8::1]")
+        self.assertEqual(args[args.index("--proto") + 1], "=https")
+        self.assertNotIn("-L", args)
+        plain = p.Steps({**p.STT_DEFAULTS}, None, lambda m: None)._curl_args("/a.m4a", None)
+        self.assertNotIn("--resolve", plain)
+        self.assertNotIn("--proto", plain)
 
 
 if __name__ == "__main__":

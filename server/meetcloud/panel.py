@@ -203,8 +203,8 @@ async def delete_meeting(request: Request, meeting_id: str, user=Depends(auth.cu
 
 # ---------- webhooks ----------
 
-def _parse_headers(text):
-    """Linhas 'Nome: valor' -> dict. Levanta ValueError com mensagem pt-BR."""
+def _parse_headers(text, forbidden=hooks.FORBIDDEN_HEADERS):
+    """Linhas 'Nome: valor' -> dict. Levanta ValueError com mensagem pt-BR (nunca com o valor)."""
     headers, seen = {}, set()
     for line in (text or "").split("\n"):
         line = line.rstrip("\r")
@@ -214,7 +214,7 @@ def _parse_headers(text):
         name, value = name.strip(" \t"), value.strip(" \t")
         if not sep or not TOKEN_CHARS.fullmatch(name):
             raise ValueError("Cabeçalho inválido: use o formato Nome: valor, com o nome só com letras, números e símbolos permitidos.")
-        if name.lower() in hooks.FORBIDDEN_HEADERS:
+        if name.lower() in forbidden:
             raise ValueError(f"O cabeçalho {name} não pode ser definido.")
         if any(c in value for c in "\r\n\0") or len(value) > MAX_HEADER_VALUE:
             raise ValueError("Valor de cabeçalho inválido (sem quebra de linha ou caracteres nulos).")
@@ -362,9 +362,20 @@ async def webhook_delete(request: Request, hook_id: int, user=Depends(auth.curre
 
 # ---------- conta ----------
 
+def _account_page(request, user, *, status=200, error=None, form=None):
+    settings = request.app.state.settings
+    own = bool(user["stt_url"])
+    stt = {"own": own, "url": user["stt_url"] or "", "model": user["stt_model"] or "",
+           "has_key": bool(user["stt_key_enc"]),
+           "header_names": _masked_headers(settings, {"headers_enc": user["stt_headers_enc"]}) if own else []}
+    if form:
+        stt.update(url=form.get("url", stt["url"]), model=form.get("model", stt["model"]))
+    return _page(request, "conta.html", user, status=status, error=error, stt=stt, mask=MASK)
+
+
 @router.get("/conta", response_class=HTMLResponse)
 async def account(request: Request, user=Depends(auth.current_user)):
-    return _page(request, "conta.html", user, error=None)
+    return _account_page(request, user)
 
 
 @router.post("/conta/idioma", response_class=HTMLResponse)
@@ -376,10 +387,70 @@ async def set_language(request: Request, user=Depends(auth.current_user), conn=D
     if raw:
         code = pipeline.language_code(raw) or ""
         if len(raw) > 40 or pipeline.api_language(code) is None:
-            return _page(request, "conta.html", user, status=400,
-                         error="Idioma não reconhecido. Use um código de 2 ou 3 letras (por exemplo pt ou en) "
-                               "ou deixe vazio para detectar automaticamente.")
+            return _account_page(request, user, status=400,
+                                 error="Idioma não reconhecido. Use um código de 2 ou 3 letras (por exemplo pt ou en) "
+                                       "ou deixe vazio para detectar automaticamente.")
     conn.execute("UPDATE users SET language=? WHERE id=?", (code, user["id"]))
+    return RedirectResponse("/conta", status_code=303)
+
+
+async def _read_stt_form(request, form):
+    """Valida o STT próprio; devolve (campos, erro). A URL, a chave e os cabeçalhos nunca vão para o log."""
+    settings = request.app.state.settings
+    url = str(form.get("url") or "").strip()
+    model = str(form.get("model") or "").strip()
+    key = str(form.get("key") or "").strip()
+    try:
+        if not url or len(url) > MAX_URL:
+            raise ValueError("Informe a URL do seu serviço de transcrição.")
+        if not model or len(model) > 200:
+            raise ValueError("Informe o modelo.")
+        if len(key) > 1000 or any(c in key for c in "\r\n\0"):
+            raise ValueError("Chave inválida (sem quebra de linha ou caracteres nulos).")
+        allow = settings.ALLOW_PRIVATE_WEBHOOKS_FOR_TESTS
+        try:
+            if not allow and url[:8].lower() != "https://":
+                raise hooks.BlockedURL("use uma URL https")
+            await run_in_threadpool(lambda: hooks.check_url(url, allow_private=allow))
+        except hooks.BlockedURL as blocked:
+            raise ValueError(f"URL recusada: {blocked}.") from None
+        headers = _parse_headers(form.get("headers"), pipeline.FORBIDDEN_HEADERS)
+    except ValueError as error:
+        return None, str(error)
+    return {"url": url, "model": model, "key": key, "headers": headers}, None
+
+
+@router.post("/conta/stt", response_class=HTMLResponse)
+async def set_stt(request: Request, user=Depends(auth.current_user), conn=Depends(auth.get_conn)):
+    form = await request.form()
+    auth.check_csrf(request, form)
+    fields, error = await _read_stt_form(request, form)
+    if error:
+        return _account_page(request, user, status=400, error=error,
+                             form={"url": str(form.get("url") or "")[:MAX_URL], "model": str(form.get("model") or "")[:200]})
+    settings = request.app.state.settings
+    if fields["key"]:
+        key_enc = crypto.seal(settings.DATA_KEY, fields["key"])
+    elif form.get("clear_key"):
+        key_enc = ""
+    else:
+        key_enc = (user["stt_key_enc"] or "") if user["stt_url"] else ""
+    if fields["headers"]:
+        headers_enc = _seal_headers(settings, fields["headers"])
+    elif form.get("clear_headers"):
+        headers_enc = ""
+    else:
+        headers_enc = (user["stt_headers_enc"] or "") if user["stt_url"] else ""
+    conn.execute("UPDATE users SET stt_url=?, stt_model=?, stt_key_enc=?, stt_headers_enc=? WHERE id=?",
+                 (fields["url"], fields["model"], key_enc, headers_enc, user["id"]))
+    return RedirectResponse("/conta", status_code=303)
+
+
+@router.post("/conta/stt/servico")
+async def reset_stt(request: Request, user=Depends(auth.current_user), conn=Depends(auth.get_conn)):
+    auth.check_csrf(request, await request.form())
+    conn.execute("UPDATE users SET stt_url=NULL, stt_model=NULL, stt_key_enc=NULL, stt_headers_enc=NULL WHERE id=?",
+                 (user["id"],))
     return RedirectResponse("/conta", status_code=303)
 
 

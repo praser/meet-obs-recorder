@@ -5,6 +5,7 @@ Processo único e síncrono (`python -m meetcloud.worker`). É o único que cham
 entregariam duas vezes. Logs só com tipo de erro e ids, nunca URLs com segredo, chaves ou texto.
 """
 import contextlib
+import json
 import logging
 import os
 import shutil
@@ -15,7 +16,7 @@ from pathlib import Path
 
 import pipeline  # host/pipeline.py (no sys.path via meetcloud/__init__.py)
 
-from . import api, db, hooks
+from . import api, crypto, db, hooks
 from . import links as links_module
 
 log = logging.getLogger("meetcloud.worker")
@@ -92,8 +93,28 @@ def _download(s3, storage, key, target):
         resp.close()
 
 
-def process(conn, settings, job, *, s3, steps, links, now):
+def _own_steps(stt):
+    return pipeline.Steps(stt, None, lambda message: None)
+
+
+def _account_stt(settings, user):
+    """STT próprio da conta como dict de `pipeline.Steps`. Checa a URL a cada uso (o DNS pode ter mudado) e
+    prende o curl ao IP checado (`--resolve`); só https (http só no ajuste de teste); sem redirecionamentos."""
+    url = user["stt_url"]
+    allow = settings.ALLOW_PRIVATE_WEBHOOKS_FOR_TESTS
+    ips = hooks.check_url(url, allow_private=allow)
+    parts, port = hooks._parse(url)
+    ip = f"[{ips[0]}]" if ":" in ips[0] else ips[0]
+    key = crypto.open_(settings.DATA_KEY, user["stt_key_enc"]) if user["stt_key_enc"] else ""
+    headers = json.loads(crypto.open_(settings.DATA_KEY, user["stt_headers_enc"])) if user["stt_headers_enc"] else {}
+    return {"STT_URL": url, "STT_MODEL": user["stt_model"], "STT_API_KEY": key, "STT_STREAM": "true",
+            "STT_LANGUAGE": "", "STT_HEADERS": headers, "STT_RESOLVE": f"{parts.hostname}:{port}:{ip}",
+            "STT_PROTO": "=http,https" if allow else "=https"}
+
+
+def process(conn, settings, job, *, s3, steps, links, now, make_steps=None):
     """Processa um job já reivindicado. Nunca levanta por falha de etapa: conta a tentativa."""
+    make_steps = make_steps or _own_steps
     user_id, meeting_id = job["user_id"], job["meeting_id"]
     work = Path(settings.TMP_DIR) / str(job["id"])
     storage = settings.storage
@@ -108,7 +129,8 @@ def process(conn, settings, job, *, s3, steps, links, now):
 
     try:
         meeting = conn.execute("SELECT * FROM meetings WHERE user_id=? AND id=?", (user_id, meeting_id)).fetchone()
-        user = conn.execute("SELECT language FROM users WHERE id=?", (user_id,)).fetchone()
+        user = conn.execute("SELECT language, stt_url, stt_model, stt_key_enc, stt_headers_enc FROM users WHERE id=?",
+                            (user_id,)).fetchone()
         if meeting is None or user is None:
             return  # reunião apagada no meio do caminho (o job some junto)
         video_key = links_module.object_key(conn, user_id, meeting_id, "video")
@@ -130,15 +152,22 @@ def process(conn, settings, job, *, s3, steps, links, now):
         fire("audio_extraction.finished")
 
         fire("transcription.started")
+        stt_steps, stt_host = steps, None
         try:
+            if user["stt_url"]:
+                transcription["model"] = user["stt_model"]
+                stt_host = hooks._safe_url(user["stt_url"])
+                stt_steps = make_steps(_account_stt(settings, user))
             fixed = pipeline.api_language(pipeline.language_code(user["language"]))
             if user["language"] and fixed is None:
                 log.warning("idioma fixo não suportado; usando detecção")
-            language = fixed or pipeline.language_code(steps.detect_language(audio))
+            language = fixed or pipeline.language_code(stt_steps.detect_language(audio))
             transcription["language"] = language
-            steps.transcribe(audio, part, fixed or pipeline.api_language(language))
+            stt_steps.transcribe(audio, part, fixed or pipeline.api_language(language))
             os.replace(part, transcript)
         except Exception as error:
+            if stt_host:
+                log.warning("STT próprio falhou (%s) em %s", type(error).__name__, stt_host)
             raise _Stage("transcription.failed", "falha na transcrição") from error
         fire("transcription.finished", transcription=dict(transcription))
 
@@ -219,7 +248,8 @@ def hooks_pump(settings, stop, *, clock=time.time, run_due=hooks.run_due):
 
 def _stt(settings):
     return {"STT_URL": settings.STT_URL, "STT_MODEL": settings.STT_MODEL,
-            "STT_API_KEY": settings.STT_API_KEY, "STT_STREAM": "true", "STT_LANGUAGE": ""}
+            "STT_API_KEY": settings.STT_API_KEY, "STT_STREAM": "true", "STT_LANGUAGE": "",
+            "STT_HEADERS": dict(settings.STT_HEADERS)}
 
 
 def loop(settings, *, clock=time.time, sleep=time.sleep, stop=None, s3=None, steps=None, links=None,

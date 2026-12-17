@@ -116,6 +116,12 @@ MIGRATIONS = [
     """
     ALTER TABLE meetings ADD COLUMN deleting INTEGER NOT NULL DEFAULT 0
     """,
+    """
+    ALTER TABLE users ADD COLUMN stt_url TEXT;
+    ALTER TABLE users ADD COLUMN stt_model TEXT;
+    ALTER TABLE users ADD COLUMN stt_key_enc TEXT;
+    ALTER TABLE users ADD COLUMN stt_headers_enc TEXT
+    """,
 ]
 
 

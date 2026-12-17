@@ -37,6 +37,7 @@ outro arquivo.
 | `STT_API_KEY` | chave (enviada como `Authorization: Bearer`); vazio = sem autenticação |
 | `STT_STREAM` | `true` = resposta em stream (SSE); `false` = texto de uma vez |
 | `STT_LANGUAGE` | vazio = o serviço detecta; ou `pt`, `en`… |
+| `STT_HEADERS` | cabeçalhos extras, um objeto JSON (veja abaixo); vazio = nenhum |
 
 Speaches (padrão):
 
@@ -63,6 +64,21 @@ STT_MODEL=whisper-large-v3
 STT_API_KEY=gsk_...
 STT_STREAM=false
 ```
+
+Cabeçalhos extras (por exemplo, um serviço atrás do Cloudflare Access) vão em `STT_HEADERS`, uma linha
+com um objeto JSON no `stt.env` (ou na variável de ambiente), com valores de exemplo aqui:
+
+```
+STT_HEADERS={"CF-Access-Client-Id": "<id>", "CF-Access-Client-Secret": "<segredo>"}
+```
+
+Não são aceitos `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Content-Type` nem
+`Authorization` (a chave é `STT_API_KEY`). Um `STT_HEADERS` inválido interrompe a transcrição com uma
+mensagem clara, sem mostrar os valores. A chave e os cabeçalhos vão ao `curl` por um arquivo temporário
+com permissão 600, nunca na linha de comando.
+
+**Não coloque segredos na linha de comando** (`STT_API_KEY=... ./transcribe.sh`, `curl -H ...`): eles ficam
+visíveis na lista de processos e no histórico do shell. Use o `stt.env` (permissão 600).
 
 Serviços na nuvem costumam limitar o arquivo a 25 MB, o que dá cerca de 1 h 10 min de áudio no
 formato gerado (mono, 48 kbit/s).
@@ -169,7 +185,13 @@ e dispara os webhooks. O acesso é só por convite.
 **O que muda enquanto o `cloud.env` existir**
 
 - O `webhooks.json` e o `stt.env` locais são **ignorados** (o log avisa). Webhooks, idioma e armazenamento
-  passam a ser configurados no painel do serviço; a transcrição usa o serviço de STT do servidor.
+  passam a ser configurados no painel do serviço; a transcrição usa o serviço de STT do servidor, a menos
+  que você configure o seu (abaixo).
+- **STT próprio.** Em `/conta`, na seção "Transcrição", escolha entre o STT do serviço e o seu: URL
+  (`https`; endereços de rede interna são recusados), modelo, chave (só de escrita: em branco mantém a
+  atual) e cabeçalhos extras (os nomes aparecem, os valores ficam mascarados; editar substitui todos).
+  "Voltar ao STT do serviço" apaga tudo. O operador do serviço define o STT padrão e seus cabeçalhos extras
+  em `STT_HEADERS` no `.env` do servidor (objeto JSON, opcional).
 - O Mac envia o vídeo em partes de 64 MB, retomável. O arquivo local nunca é apagado.
 - Os eventos têm o mesmo formato do PR #5, mas `files.video.path` é o caminho original no Mac,
   `audio.path` e `transcript.path` são `null`, e todo `url` é um link do serviço

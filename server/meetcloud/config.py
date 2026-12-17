@@ -1,5 +1,7 @@
 from dataclasses import dataclass, field, fields
 
+import pipeline  # host/pipeline.py (no sys.path via meetcloud/__init__.py)
+
 REQUIRED = (
     "BASE_URL", "DB_PATH", "DATA_KEY", "LINK_KEY", "RESEND_API_KEY",
     "S3_ENDPOINT", "S3_BUCKET", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY",
@@ -24,6 +26,7 @@ class Settings:
     STT_MODEL: str
     STT_API_KEY: str = field(repr=False)
     TMP_DIR: str
+    STT_HEADERS: dict = field(default_factory=dict, repr=False)
     MAIL_FROM: str = "Meet <meet@rocketcode.sh>"
     S3_REGION: str = "us-east-1"
     S3_ADDRESSING: str = "path"
@@ -39,9 +42,13 @@ class Settings:
                 raise SystemExit(f"variável de ambiente obrigatória ausente: {name}")
             values[name] = env[name].strip()
         for field in fields(cls):
-            if field.name in values or field.name not in env or field.name in _BOOLS:
+            if field.name in values or field.name not in env or field.name in _BOOLS or field.name == "STT_HEADERS":
                 continue
             values[field.name] = env[field.name]
+        try:
+            values["STT_HEADERS"] = pipeline.parse_headers(env.get("STT_HEADERS"))
+        except ValueError as error:
+            raise SystemExit(f"STT_HEADERS inválido: {error}") from None
         for name in _BOOLS:
             if name in env:
                 values[name] = env[name].strip().lower() in _TRUE

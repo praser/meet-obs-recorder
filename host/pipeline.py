@@ -23,7 +23,12 @@ STT_DEFAULTS = {
     "STT_API_KEY": "",
     "STT_STREAM": "true",
     "STT_LANGUAGE": "",
+    "STT_HEADERS": {},
 }
+TOKEN_RE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+# The API key has its own setting (STT_API_KEY); these must never be set through STT_HEADERS.
+FORBIDDEN_HEADERS = {"host", "content-length", "transfer-encoding", "connection", "content-type", "authorization"}
+MAX_HEADER_VALUE = 1000
 STT_CONFIG = Path.home() / ".config/meet-obs-recorder/stt.env"
 SAMPLE_SECONDS = 30
 LANGUAGES = {
@@ -39,6 +44,35 @@ LINE_RE = re.compile(r"^\s*(STT_[A-Z_]+)=(.*)$")
 
 # ---------- configuration and small helpers ----------
 
+def validate_headers(headers):
+    """Checks a {name: value} dict of extra STT headers; returns it. Raises ValueError (pt-BR) without echoing values."""
+    if not isinstance(headers, dict):
+        raise ValueError("deve ser um objeto JSON no formato {\"Nome\": \"valor\"}")
+    seen = set()
+    for name, value in headers.items():
+        if not isinstance(name, str) or not TOKEN_RE.fullmatch(name):
+            raise ValueError("nome de cabeçalho inválido (só letras, números e símbolos de token)")
+        if name.lower() in FORBIDDEN_HEADERS:
+            raise ValueError(f"o cabeçalho {name} não pode ser definido aqui")
+        if name.lower() in seen:
+            raise ValueError(f"o cabeçalho {name} está repetido")
+        seen.add(name.lower())
+        if not isinstance(value, str) or len(value) > MAX_HEADER_VALUE or any(c in value for c in "\r\n\0"):
+            raise ValueError(f"valor inválido para o cabeçalho {name} (texto sem quebra de linha ou caractere nulo)")
+    return headers
+
+
+def parse_headers(text):
+    """JSON object text -> validated dict; empty text means no headers. Errors never include header values."""
+    if not text or not str(text).strip():
+        return {}
+    try:
+        data = json.loads(text)
+    except ValueError:
+        raise ValueError("JSON inválido") from None
+    return validate_headers(data)
+
+
 def load_stt_config(env=None, path=None):
     """Same rules as before: env > file > defaults; file is read, never executed; only STT_* keys."""
     env = os.environ if env is None else env
@@ -49,7 +83,14 @@ def load_stt_config(env=None, path=None):
             m = LINE_RE.match(line)
             if not m:
                 continue
-            value = re.split(r"\s+#", m.group(2), maxsplit=1)[0].strip()
+            value = m.group(2).strip()
+            if m.group(1) == "STT_HEADERS" and value.startswith("{"):
+                try:  # a JSON object may itself contain " #"; keep only the object, drop a trailing comment
+                    value = value[:json.JSONDecoder().raw_decode(value)[1]]
+                except ValueError:
+                    pass
+            else:
+                value = re.split(r"\s+#", value, maxsplit=1)[0].strip()
             if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
                 value = value[1:-1]
             from_file[m.group(1)] = value
@@ -59,6 +100,11 @@ def load_stt_config(env=None, path=None):
             config[key] = env[key]
         elif key in from_file:
             config[key] = from_file[key]
+    try:
+        config["STT_HEADERS"] = parse_headers(config["STT_HEADERS"]) if isinstance(config["STT_HEADERS"], str) \
+            else validate_headers(config["STT_HEADERS"])
+    except ValueError as error:
+        raise ValueError(f"STT_HEADERS inválido: {error}") from None
     return config
 
 
@@ -106,20 +152,29 @@ class Steps:
                    "-vn", "-ac", "1", "-c:a", "aac", "-b:a", "48k", audio])
 
     def _curl_args(self, audio, header_file):
-        args = ["curl", "-NsS", "--fail-with-body", self.stt["STT_URL"], "-F", f"file=@{audio}",
-                "-F", f"model={self.stt['STT_MODEL']}"]
+        args = ["curl", "-NsS", "--fail-with-body"]
+        if self.stt.get("STT_PROTO"):
+            args += ["--proto", self.stt["STT_PROTO"]]
+        if self.stt.get("STT_RESOLVE"):
+            args += ["--resolve", self.stt["STT_RESOLVE"]]
+        args += [self.stt["STT_URL"], "-F", f"file=@{audio}", "-F", f"model={self.stt['STT_MODEL']}"]
         if header_file:
             args += ["-H", f"@{header_file}"]
         return args
 
     def _with_auth(self, fn):
-        """Writes the API key to a 0600 temp file (curl -H @file) so it never shows in the process list."""
-        if not self.stt.get("STT_API_KEY"):
+        """Writes the API key and the extra headers to one 0600 temp file (curl -H @file): never in argv or logs."""
+        lines = []
+        if self.stt.get("STT_API_KEY"):
+            lines.append(f"Authorization: Bearer {self.stt['STT_API_KEY']}")
+        extra = validate_headers(dict(self.stt.get("STT_HEADERS") or {}))
+        lines += [f"{name}: {value}" for name, value in extra.items()]
+        if not lines:
             return fn(None)
         fd, header_file = tempfile.mkstemp()
         try:
             with os.fdopen(fd, "w") as f:
-                f.write(f"Authorization: Bearer {self.stt['STT_API_KEY']}\n")
+                f.write("\n".join(lines) + "\n")
             return fn(header_file)
         finally:
             os.unlink(header_file)
@@ -246,7 +301,11 @@ def main(argv):
         return 2
     video = args[0]
     meeting = meeting or meeting_from_filename(video)
-    stt = load_stt_config()
+    try:
+        stt = load_stt_config()
+    except ValueError as error:
+        print(str(error), file=sys.stderr)
+        return 2
     storage = webhooks.load_config().get("storage") or None
     base = str(Path(video).with_suffix(""))
 
