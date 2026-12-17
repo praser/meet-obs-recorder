@@ -33,6 +33,11 @@ STT_ENV="$FAKE_HOME/.config/meet-obs-recorder/stt.env"
 grep -q "^STT_URL=https://stt.praser.nl/v1/audio/transcriptions$" "$STT_ENV" || fail "stt.env default URL"
 grep -q "^STT_STREAM=true$" "$STT_ENV" || fail "stt.env default stream"
 
+HOOKS="$FAKE_HOME/.config/meet-obs-recorder/webhooks.json"
+[[ -f $HOOKS ]] || fail "webhooks.json not created"
+[[ $(stat -f %Lp "$HOOKS") == 600 ]] || fail "webhooks.json must be 600"
+python3 -c "import json,sys; c=json.load(open(sys.argv[1])); assert c=={'storage': None, 'webhooks': []}, c" "$HOOKS" || fail "webhooks.json default content"
+
 BEFORE=$(cat "$CFG_DIR/config.json" "$MANIFEST" | shasum)
 run_install || fail "second install failed"
 AFTER=$(cat "$CFG_DIR/config.json" "$MANIFEST" | shasum)
@@ -40,6 +45,9 @@ AFTER=$(cat "$CFG_DIR/config.json" "$MANIFEST" | shasum)
 print 'STT_MODEL=meu-modelo' > "$STT_ENV"
 run_install || fail "third install failed"
 [[ "$(cat "$STT_ENV")" == "STT_MODEL=meu-modelo" ]] || fail "install overwrote stt.env"
+print '{"webhooks": [{"url": "x"}]}' > "$HOOKS"
+run_install || fail "fourth install failed"
+[[ "$(cat "$HOOKS")" == '{"webhooks": [{"url": "x"}]}' ]] || fail "install overwrote webhooks.json"
 
 print '{"server_enabled": false, "server_password": "", "server_port": 4455, "auth_required": false}' > "$CFG_DIR/config.json"
 run_install || fail "install with empty password failed"
