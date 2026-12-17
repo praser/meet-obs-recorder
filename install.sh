@@ -76,8 +76,16 @@ CFG
   chmod 600 "$STT_ENV"
 fi
 
+# 5. Webhooks e armazenamento S3 (vazios). Nunca sobrescreve.
+HOOKS="$HOME/.config/meet-obs-recorder/webhooks.json"
+if [[ ! -e $HOOKS ]]; then
+  (umask 077; print -r -- '{"storage": null, "webhooks": []}' > "$HOOKS")
+  chmod 600 "$HOOKS"
+fi
+
 print "Instalado. Próximos passos:
   1. Chrome → chrome://extensions → ative o Modo do desenvolvedor → Carregar sem compactação → $ROOT/extension
      (o ID mostrado deve ser $EXT_ID)
   2. No OBS, crie a cena \"Reunião\" (veja o README).
-  3. Serviço de transcrição: $STT_ENV"
+  3. Serviço de transcrição: $STT_ENV
+  4. Webhooks e armazenamento S3: $HOOKS"

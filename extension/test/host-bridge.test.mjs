@@ -28,14 +28,16 @@ test('maps methods to host commands', async () => {
   await host.launchObs();
   await host.quitObs();
   assert.deepEqual(await host.rename('/rec/o.mkv', 'base'), { path: '/rec/a.mkv' });
-  await host.postProcess('/rec/a.mkv');
+  await host.postProcess('/rec/a.mkv', { id: 'm', room: 'r' });
+  await host.emit('meeting.started', { meeting: { id: 'm' } });
   assert.deepEqual(send.sent, [
     [HOST_NAME, { cmd: 'get-config' }],
     [HOST_NAME, { cmd: 'is-obs-running' }],
     [HOST_NAME, { cmd: 'launch-obs' }],
     [HOST_NAME, { cmd: 'quit-obs' }],
     [HOST_NAME, { cmd: 'rename', path: '/rec/o.mkv', base: 'base' }],
-    [HOST_NAME, { cmd: 'post-process', path: '/rec/a.mkv' }],
+    [HOST_NAME, { cmd: 'post-process', path: '/rec/a.mkv', meeting: { id: 'm', room: 'r' } }],
+    [HOST_NAME, { cmd: 'emit', event: 'meeting.started', data: { meeting: { id: 'm' } } }],
   ]);
 });
 

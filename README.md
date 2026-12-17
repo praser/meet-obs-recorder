@@ -67,6 +67,81 @@ STT_STREAM=false
 Serviços na nuvem costumam limitar o arquivo a 25 MB, o que dá cerca de 1 h 10 min de áudio no
 formato gerado (mono, 48 kbit/s).
 
+## Webhooks e arquivos na nuvem
+
+Cada etapa do ciclo da reunião pode disparar webhooks para qualquer serviço da web, com links assinados
+(que expiram) para baixar o vídeo, o áudio e a transcrição, e com o idioma da transcrição.
+A configuração fica em `~/.config/meet-obs-recorder/webhooks.json` (criado pelo `install.sh`,
+permissão 600, fora do repositório):
+
+```json
+{
+  "storage": {
+    "endpoint": "https://<conta>.r2.cloudflarestorage.com",
+    "region": "auto",
+    "bucket": "reunioes",
+    "access_key_id": "...",
+    "secret_access_key": "...",
+    "prefix": "meet/",
+    "addressing": "path",
+    "url_expiry_days": 7
+  },
+  "webhooks": [
+    {
+      "url": "https://exemplo.com/hook",
+      "method": "POST",
+      "headers": {"Authorization": "Bearer ..."},
+      "events": ["*"],
+      "secret": "opcional"
+    }
+  ]
+}
+```
+
+- **storage**: qualquer armazenamento compatível com S3. AWS S3: `"endpoint": "https://s3.<região>.amazonaws.com"`,
+  `"region": "<região>"`, `"addressing": "virtual"`. MinIO: `"endpoint": "https://minio.exemplo:9000"`,
+  `"region": "us-east-1"`. Links valem no máximo 7 dias. Com `"storage": null`, nada é enviado e os `url` vêm `null`.
+- **webhooks**: `events` é uma lista de eventos ou `["*"]`; `method` padrão `POST`. Com `secret`, cada
+  requisição leva `X-Meet-Signature: sha256=<HMAC-SHA256 do corpo>`.
+- Entrega em segundo plano: timeout de 10 s, 3 tentativas. Falhas em
+  `~/Library/Logs/meet-obs-recorder/webhooks.log`. Os eventos podem chegar fora de ordem: use `timestamp`.
+
+| Evento | Quando |
+|---|---|
+| `meeting.started` / `meeting.finished` | você entra / sai da chamada |
+| `recording.started` / `recording.finished` / `recording.failed` | gravação automática iniciada / arquivo pronto / falha |
+| `audio_extraction.started` / `.finished` / `.failed` | extração do áudio mono |
+| `transcription.started` / `.finished` / `.failed` | transcrição (inclui idioma e modelo) |
+| `upload.started` / `.finished` / `.failed` | envio de cada arquivo (`upload.file`: `audio`, `transcript`, `video`) |
+| `processing.finished` | fim de tudo, com os três links e o idioma |
+
+Gravações manuais disparam só os eventos de reunião. Exemplo de corpo:
+
+```json
+{
+  "event": "processing.finished",
+  "timestamp": "2026-12-17T14:40:02-03:00",
+  "meeting": {"id": "abc-defg-hij_2026-12-17T14:03:22-03:00", "room": "abc-defg-hij", "url": "https://meet.google.com/abc-defg-hij"},
+  "files": {
+    "video": {"path": "/Users/.../2026-12-17 14-03 Meet abc-defg-hij.mov", "url": "https://...X-Amz-Signature=..."},
+    "audio": {"path": "/Users/.../2026-12-17 14-03 Meet abc-defg-hij.m4a", "url": "https://..."},
+    "transcript": {"path": "/Users/.../2026-12-17 14-03 Meet abc-defg-hij.txt", "url": "https://..."}
+  },
+  "transcription": {"language": "pt", "model": "Systran/faster-whisper-large-v3"}
+}
+```
+
+Eventos `*.failed` trazem `"error": {"message": "..."}`; `upload.*` trazem `"upload": {"file": "..."}`.
+O idioma vem de `STT_LANGUAGE` ou é detectado nos primeiros 30 s do áudio; `null` se o serviço não informar.
+
+Verificando a assinatura (Python):
+
+```python
+import hashlib, hmac
+esperado = "sha256=" + hmac.new(SEGREDO.encode(), corpo_bruto, hashlib.sha256).hexdigest()
+assert hmac.compare_digest(esperado, request.headers["X-Meet-Signature"])
+```
+
 ## Requisitos
 
 macOS, Google Chrome, OBS 28+ (testado com 33), `python3`, `node` e `ffmpeg` (Homebrew).

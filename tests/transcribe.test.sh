@@ -20,15 +20,19 @@ cat > $TMP/bin/curl <<'SH'
 echo "curl $*" >> "$CALLS"
 prev=""
 stream=0
+verbose=0
 for a in "$@"; do
   if [ "$prev" = "-H" ]; then
     case "$a" in @*) echo "header: $(cat "${a#@}")" >> "$CALLS" ;; *) echo "header: $a" >> "$CALLS" ;; esac
   fi
   [ "$a" = "stream=true" ] && stream=1
+  [ "$a" = "response_format=verbose_json" ] && verbose=1
   prev=$a
 done
 [ "${FAKE_CURL_FAIL:-0}" = 1 ] && { echo "HTTP 502 Bad Gateway" >&2; exit 22; }
-if [ $stream = 1 ]; then
+if [ $verbose = 1 ]; then
+  printf '{"language":"portuguese","text":"amostra"}'
+elif [ $stream = 1 ]; then
   printf 'data: {"type":"transcript.text.delta","delta":" Olá, pessoal."}\n\n'
   printf 'data: {"type":"transcript.text.done","text":""}\n\n'
 else
@@ -56,7 +60,9 @@ run "$VIDEO" || fail "success run exited non-zero"
 [[ ! -e "$BASE.txt.part" ]] || fail "part file left behind"
 grep -q -- "-vn -ac 1 -c:a aac -b:a 48k" $LOG || fail "ffmpeg args"
 grep -q -- "model=Systran/faster-whisper-large-v3" $LOG && grep -q -- "stream=true" $LOG || fail "curl args"
-grep -q -- "language=" $LOG && fail "language must be auto-detected by default"
+grep -q -- "response_format=verbose_json" $LOG || fail "language detection sample missing"
+grep -q -- "-t 30" $LOG || fail "sample must be 30 s"
+grep "^curl" $LOG | grep -v verbose_json | grep -q -- "language=pt" || fail "detected language not used"
 grep -q -- "https://stt.praser.nl/v1/audio/transcriptions" $LOG || fail "default URL"
 grep -q "^header:" $LOG && fail "no auth header without key"
 grep -q "Transcrição pronta" $LOG || fail "success notification"
@@ -74,6 +80,7 @@ grep -q "Falha na transcrição" $LOG || fail "failure notification"
 rm -f "$BASE.txt" "$BASE.log"; : > $LOG
 STT_LANGUAGE=en run_lang "$VIDEO" || fail "run with STT_LANGUAGE failed"
 grep -q -- "language=en" $LOG || fail "STT_LANGUAGE not forwarded"
+grep -q -- "verbose_json" $LOG && fail "fixed language must skip detection"
 
 # Config file: URL, model, key, stream off; key must not appear in curl's argv.
 CFG_DIR=$TMP/home/.config/meet-obs-recorder

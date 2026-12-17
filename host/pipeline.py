@@ -1,0 +1,262 @@
+"""Post-processing of a recording: mono audio, language, transcription, S3 uploads and webhook events.
+
+Usage: pipeline.py <video> [--meeting-json JSON]
+Exit codes: 0 ok (or transcript already exists), 1 extraction/transcription failed, 2 usage.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import s3  # noqa: E402
+import sse_to_text  # noqa: E402
+import webhooks  # noqa: E402
+
+STT_DEFAULTS = {
+    "STT_URL": "https://stt.praser.nl/v1/audio/transcriptions",
+    "STT_MODEL": "Systran/faster-whisper-large-v3",
+    "STT_API_KEY": "",
+    "STT_STREAM": "true",
+    "STT_LANGUAGE": "",
+}
+STT_CONFIG = Path.home() / ".config/meet-obs-recorder/stt.env"
+SAMPLE_SECONDS = 30
+LANGUAGES = {
+    "portuguese": "pt", "english": "en", "spanish": "es", "french": "fr", "german": "de", "italian": "it",
+    "dutch": "nl", "japanese": "ja", "chinese": "zh", "korean": "ko", "russian": "ru", "arabic": "ar",
+    "hindi": "hi", "turkish": "tr", "polish": "pl", "ukrainian": "uk", "swedish": "sv", "catalan": "ca",
+    "galician": "gl", "hebrew": "he", "greek": "el", "czech": "cs", "danish": "da", "finnish": "fi",
+    "norwegian": "no", "romanian": "ro", "hungarian": "hu", "indonesian": "id", "vietnamese": "vi", "thai": "th",
+}
+NAME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}) (\d{2})-(\d{2}) Meet ([a-z]{3}-[a-z]{4}-[a-z]{3})")
+LINE_RE = re.compile(r"^\s*(STT_[A-Z_]+)=(.*)$")
+
+
+# ---------- configuration and small helpers ----------
+
+def load_stt_config(env=None, path=None):
+    """Same rules as before: env > file > defaults; file is read, never executed; only STT_* keys."""
+    env = os.environ if env is None else env
+    path = Path(path or env.get("STT_CONFIG") or STT_CONFIG)
+    from_file = {}
+    if path.is_file():
+        for line in path.read_text().splitlines():
+            m = LINE_RE.match(line)
+            if not m:
+                continue
+            value = re.split(r"\s+#", m.group(2), maxsplit=1)[0].strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            from_file[m.group(1)] = value
+    config = dict(STT_DEFAULTS)
+    for key in set(STT_DEFAULTS) | set(from_file):
+        if key in env:
+            config[key] = env[key]
+        elif key in from_file:
+            config[key] = from_file[key]
+    return config
+
+
+def language_code(name):
+    if not name:
+        return None
+    return LANGUAGES.get(name.strip().lower(), name.strip().lower())
+
+
+def api_language(code):
+    """Only ISO-like codes are sent to the STT service; anything else lets the service auto-detect."""
+    return code if code and re.fullmatch(r"[a-z]{2,3}", code) else None
+
+
+def meeting_from_filename(path):
+    m = NAME_RE.match(Path(path).stem)
+    if not m:
+        return None
+    day, hh, mm, room = m.groups()
+    return {"id": f"{room}_{day}T{hh}:{mm}", "room": room, "url": f"https://meet.google.com/{room}"}
+
+
+def notify(message):
+    script = ['-e', 'on run argv', '-e', 'display notification (item 2 of argv) with title (item 1 of argv)', '-e', 'end run']
+    subprocess.run(["osascript", *script, "Gravação do Meet", message],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+# ---------- real steps (ffmpeg, STT service, S3) ----------
+
+class Steps:
+    def __init__(self, stt, storage, log):
+        self.stt, self.storage, self.log = stt, storage, log
+
+    def _run(self, argv, **kwargs):
+        result = subprocess.run(argv, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, **kwargs)
+        if result.stderr:
+            self.log(result.stderr.rstrip())
+        if result.returncode != 0:
+            raise RuntimeError(f"{argv[0]} saiu com código {result.returncode}: {(result.stderr or '').strip()[:300]}")
+        return result
+
+    def extract_audio(self, video, audio, extra=()):
+        self._run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", video, *extra,
+                   "-vn", "-ac", "1", "-c:a", "aac", "-b:a", "48k", audio])
+
+    def _curl_args(self, audio, header_file):
+        args = ["curl", "-NsS", "--fail-with-body", self.stt["STT_URL"], "-F", f"file=@{audio}",
+                "-F", f"model={self.stt['STT_MODEL']}"]
+        if header_file:
+            args += ["-H", f"@{header_file}"]
+        return args
+
+    def _with_auth(self, fn):
+        """Writes the API key to a 0600 temp file (curl -H @file) so it never shows in the process list."""
+        if not self.stt.get("STT_API_KEY"):
+            return fn(None)
+        fd, header_file = tempfile.mkstemp()
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(f"Authorization: Bearer {self.stt['STT_API_KEY']}\n")
+            return fn(header_file)
+        finally:
+            os.unlink(header_file)
+
+    def detect_language(self, audio):
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                sample = str(Path(d) / "sample.m4a")
+                self.extract_audio(audio, sample, extra=("-t", str(SAMPLE_SECONDS)))
+                result = self._with_auth(lambda h: self._run(
+                    self._curl_args(sample, h) + ["-F", "response_format=verbose_json"], stdout=subprocess.PIPE))
+                return language_code(json.loads(result.stdout).get("language"))
+        except Exception as error:  # detection is best-effort
+            self.log(f"detecção de idioma falhou: {error}")
+            return None
+
+    def transcribe(self, audio, part, language):
+        def call(header_file):
+            args = self._curl_args(audio, header_file)
+            if language:
+                args += ["-F", f"language={language}"]
+            with open(part, "w") as out:
+                if self.stt["STT_STREAM"] == "true":
+                    proc = subprocess.Popen(args + ["-F", "stream=true"], stdin=subprocess.DEVNULL,
+                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    parsed = sse_to_text.main(proc.stdout, out)
+                    if parsed != 0:
+                        proc.kill()  # error event: stop curl instead of waiting for the rest of the stream
+                    stderr = proc.stderr.read()
+                    code = proc.wait()
+                    if stderr:
+                        self.log(stderr.rstrip())
+                    if code != 0 or parsed != 0:
+                        raise RuntimeError(f"transcrição falhou (curl {code}): {stderr.strip()[:300]}")
+                else:
+                    self._run(args + ["-F", "response_format=text"], stdout=out)
+        self._with_auth(call)
+
+    def upload(self, path):
+        key = s3.object_key(self.storage, Path(path).name)
+        s3.put_object(self.storage, key, path)
+        return s3.presign_get(self.storage, key)
+
+
+# ---------- orchestration ----------
+
+def run(video, meeting, *, stt, steps, storage_enabled, emit, notify):
+    video = str(video)
+    base = str(Path(video).with_suffix(""))
+    name = Path(base).name
+    audio, txt, part, logfile = f"{base}.m4a", f"{base}.txt", f"{base}.txt.part", f"{base}.log"
+    if Path(txt).exists():
+        print(f"Transcrição já existe: {txt}")
+        return 0
+
+    files = {"video": {"path": video, "url": None}, "audio": {"path": None, "url": None},
+             "transcript": {"path": None, "url": None}}
+    transcription = {"language": None, "model": stt.get("STT_MODEL")}
+
+    def fire(event, **extra):
+        data = {"meeting": meeting, "files": json.loads(json.dumps(files)), **extra}
+        try:
+            emit(event, data)
+        except Exception:
+            pass
+
+    def log(message):
+        with open(logfile, "a") as f:
+            f.write(message + "\n")
+
+    def fail(event, error):
+        log(f"{event}: {error}")
+        fire(event, error={"message": str(error)})
+        Path(part).unlink(missing_ok=True)
+        notify(f"Falha na transcrição: {name}")
+        return 1
+
+    log(f"== {datetime.now():%Y-%m-%d %H:%M:%S} {video}")
+    fire("audio_extraction.started")
+    try:
+        steps.extract_audio(video, audio)
+    except Exception as error:
+        return fail("audio_extraction.failed", error)
+    files["audio"]["path"] = audio
+    fire("audio_extraction.finished")
+
+    fire("transcription.started")
+    try:
+        language = language_code(stt.get("STT_LANGUAGE")) or language_code(steps.detect_language(audio))
+        transcription["language"] = language
+        steps.transcribe(audio, part, api_language(language) if not stt.get("STT_LANGUAGE") else language)
+    except Exception as error:
+        return fail("transcription.failed", error)
+    os.replace(part, txt)
+    files["transcript"]["path"] = txt
+    fire("transcription.finished", transcription=transcription)
+    Path(logfile).unlink(missing_ok=True)
+    notify(f"Transcrição pronta: {name}")
+
+    if storage_enabled:
+        # Smallest first so the transcript is available before the (large) video finishes uploading.
+        for kind in ("audio", "transcript", "video"):
+            fire("upload.started", upload={"file": kind})
+            try:
+                files[kind]["url"] = steps.upload(files[kind]["path"])
+                fire("upload.finished", upload={"file": kind})
+            except Exception as error:
+                webhooks.log_line(f"envio de {files[kind]['path']} falhou: {error}")
+                fire("upload.failed", upload={"file": kind}, error={"message": str(error)})
+
+    fire("processing.finished", transcription=transcription)
+    return 0
+
+
+def main(argv):
+    args = argv[1:]
+    meeting = None
+    if "--meeting-json" in args:
+        i = args.index("--meeting-json")
+        meeting = json.loads(args[i + 1])
+        del args[i:i + 2]
+    if len(args) != 1:
+        print("Uso: transcribe.sh <video> [--meeting-json JSON]", file=sys.stderr)
+        return 2
+    video = args[0]
+    meeting = meeting or meeting_from_filename(video)
+    stt = load_stt_config()
+    storage = webhooks.load_config().get("storage") or None
+    base = str(Path(video).with_suffix(""))
+
+    def log(message):
+        with open(f"{base}.log", "a") as f:
+            f.write(message + "\n")
+
+    return run(video, meeting, stt=stt, steps=Steps(stt, storage, log), storage_enabled=bool(storage),
+               emit=webhooks.spawn_emit, notify=notify)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
