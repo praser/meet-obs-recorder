@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "Meet → OBS Recorder",
+  "version": "1.0.0",
+  "description": "Grava automaticamente no OBS as chamadas do Google Meet.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApLflEg8AK9fu7Xb3IMHEiFRRpEUFJ1OuBFr/U0oOk+D+ZiylogbsU1N1ICFfCOwlIryZQXIAqvnevTfqXX6Bl2xrAe6jRxMl1srw3i1+AIw/cpzDPL+se9Nc8nIoCMh9a6e+pW7KsvoSDfnnUV8iHsrzKhp/Hr6E+9KnIrO+jFge4SYO83SYe4jHEvx/4q8X3z1d8QcoqZ0lzrgcpZV4EsJHFjfOSkbTQDeKi420/rOt+cgmwo0npYQNQJQs4P6sGnr454jeuGMBmct+VG8jvEnsybECA5scy4V/FNfVCFLFlV6KNhN4ocBGNS46o7tvOfMbollGYlQn1jih0fLCKwIDAQAB",
+  "permissions": ["nativeMessaging", "notifications", "tabs", "storage", "alarms"],
+  "background": { "service_worker": "src/background.js", "type": "module" },
+  "content_scripts": [
+    {
+      "matches": ["https://meet.google.com/*"],
+      "js": ["src/detect.js", "src/content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "icons": { "128": "icons/icon128.png" }
+}
