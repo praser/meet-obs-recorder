@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block title %}Conta — Meet{% endblock %}
+{% block content %}
+<h1>Conta</h1>
+<p>{{ user.email }}</p>
+{% if error %}<div class="error">{{ error }}</div>{% endif %}
+{% if notice %}<p class="muted">{{ notice }}</p>{% endif %}
+<h2>Idioma da transcrição</h2>
+<p class="muted">Vazio detecta o idioma automaticamente. Para fixar, informe o código de 2 ou 3 letras (por exemplo pt, en, es).</p>
+<form method="post" action="/conta/idioma">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label>Idioma <input type="text" name="language" maxlength="40" value="{{ user.language }}" placeholder="automático"></label>
+  <button type="submit">Salvar</button>
+</form>
+<h2>Transcrição</h2>
+{% if stt.own %}
+<p>Usando o <strong>seu STT</strong>: {{ stt.url }} (modelo {{ stt.model }}).</p>
+<p>Chave: {% if stt.has_key %}definida (não é exibida novamente){% else %}não definida{% endif %}</p>
+<p>Cabeçalhos atuais:
+  {% for name in stt.header_names %}{{ name }}: {{ mask }}{% if not loop.last %}, {% endif %}{% else %}nenhum{% endfor %}
+</p>
+{% else %}
+<p>Usando o <strong>STT do serviço</strong>. Se preferir, use o seu próprio serviço (API no formato da OpenAI, <code>https</code>).</p>
+{% endif %}
+<form method="post" action="/conta/stt">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label>URL <input type="text" name="url" maxlength="2000" value="{{ stt.url }}" placeholder="https://stt.exemplo.com/v1/audio/transcriptions"></label>
+  <label>Modelo <input type="text" name="model" maxlength="200" value="{{ stt.model }}"></label>
+  <label>Chave <input type="password" name="key" autocomplete="off" placeholder="deixe vazio para manter a atual"></label>
+  <label><input type="checkbox" name="clear_key" value="1"> Remover a chave</label>
+  <label>Cabeçalhos extras (um por linha, <code>Nome: valor</code>)
+    <textarea name="headers" rows="3" autocomplete="off"></textarea></label>
+  <p class="muted">Deixe os cabeçalhos em branco para manter os atuais; preencher substitui todos. A chave e os valores nunca são exibidos.</p>
+  <label><input type="checkbox" name="clear_headers" value="1"> Remover todos os cabeçalhos</label>
+  <button type="submit">Salvar STT próprio</button>
+</form>
+{% if stt.own %}
+<form method="post" action="/conta/stt/servico">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit">Voltar ao STT do serviço</button>
+</form>
+{% endif %}
+<h2>Sessões</h2>
+<form method="post" action="/sair-de-todos">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit" class="danger">Sair de todos os dispositivos</button>
+</form>
+{% endblock %}

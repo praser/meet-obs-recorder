@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block title %}Convite criado — Meet{% endblock %}
+{% block content %}
+<h1>Convite criado</h1>
+<div class="notice">
+  <p>Envie este link para a pessoa convidada. Ele vale por 7 dias, só pode ser usado uma vez e não será mostrado novamente.</p>
+  <p><code class="secret">{{ link }}</code></p>
+</div>
+<p><a href="/dono">Voltar</a></p>
+{% endblock %}

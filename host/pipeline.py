@@ -23,7 +23,13 @@ STT_DEFAULTS = {
     "STT_API_KEY": "",
     "STT_STREAM": "true",
     "STT_LANGUAGE": "",
+    "STT_HEADERS": {},
 }
+TOKEN_RE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+# The API key has its own setting (STT_API_KEY); these must never be set through STT_HEADERS.
+FORBIDDEN_HEADERS = {"host", "content-length", "transfer-encoding", "connection", "content-type", "authorization"}
+MAX_HEADER_VALUE = 1000
+MAX_TIME = 7200  # seconds, whole curl call
 STT_CONFIG = Path.home() / ".config/meet-obs-recorder/stt.env"
 SAMPLE_SECONDS = 30
 LANGUAGES = {
@@ -39,6 +45,35 @@ LINE_RE = re.compile(r"^\s*(STT_[A-Z_]+)=(.*)$")
 
 # ---------- configuration and small helpers ----------
 
+def validate_headers(headers):
+    """Checks a {name: value} dict of extra STT headers; returns it. Raises ValueError (pt-BR) without echoing values."""
+    if not isinstance(headers, dict):
+        raise ValueError("deve ser um objeto JSON no formato {\"Nome\": \"valor\"}")
+    seen = set()
+    for name, value in headers.items():
+        if not isinstance(name, str) or not TOKEN_RE.fullmatch(name):
+            raise ValueError("nome de cabeçalho inválido (só letras, números e símbolos de token)")
+        if name.lower() in FORBIDDEN_HEADERS:
+            raise ValueError(f"o cabeçalho {name} não pode ser definido aqui")
+        if name.lower() in seen:
+            raise ValueError(f"o cabeçalho {name} está repetido")
+        seen.add(name.lower())
+        if not isinstance(value, str) or len(value) > MAX_HEADER_VALUE or any(c in value for c in "\r\n\0"):
+            raise ValueError(f"valor inválido para o cabeçalho {name} (texto sem quebra de linha ou caractere nulo)")
+    return headers
+
+
+def parse_headers(text):
+    """JSON object text -> validated dict; empty text means no headers. Errors never include header values."""
+    if not text or not str(text).strip():
+        return {}
+    try:
+        data = json.loads(text)
+    except ValueError:
+        raise ValueError("JSON inválido") from None
+    return validate_headers(data)
+
+
 def load_stt_config(env=None, path=None):
     """Same rules as before: env > file > defaults; file is read, never executed; only STT_* keys."""
     env = os.environ if env is None else env
@@ -49,7 +84,14 @@ def load_stt_config(env=None, path=None):
             m = LINE_RE.match(line)
             if not m:
                 continue
-            value = re.split(r"\s+#", m.group(2), maxsplit=1)[0].strip()
+            value = m.group(2).strip()
+            if m.group(1) == "STT_HEADERS" and value.startswith("{"):
+                try:  # a JSON object may itself contain " #"; keep only the object, drop a trailing comment
+                    value = value[:json.JSONDecoder().raw_decode(value)[1]]
+                except ValueError:
+                    pass
+            else:
+                value = re.split(r"\s+#", value, maxsplit=1)[0].strip()
             if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
                 value = value[1:-1]
             from_file[m.group(1)] = value
@@ -59,7 +101,19 @@ def load_stt_config(env=None, path=None):
             config[key] = env[key]
         elif key in from_file:
             config[key] = from_file[key]
+    try:
+        config["STT_HEADERS"] = parse_headers(config["STT_HEADERS"]) if isinstance(config["STT_HEADERS"], str) \
+            else validate_headers(config["STT_HEADERS"])
+    except ValueError as error:
+        raise ValueError(f"STT_HEADERS inválido: {error}") from None
     return config
+
+
+def curl_config_line(name, value):
+    """One curl -K config line with the value double-quoted and escaped (\\ \" \t \n \r \v)."""
+    escaped = (value.replace("\\", "\\\\").replace('"', '\\"').replace("\t", "\\t")
+               .replace("\n", "\\n").replace("\r", "\\r").replace("\v", "\\v"))
+    return f'{name} = "{escaped}"\n'
 
 
 def language_code(name):
@@ -105,46 +159,78 @@ class Steps:
         self._run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", video, *extra,
                    "-vn", "-ac", "1", "-c:a", "aac", "-b:a", "48k", audio])
 
-    def _curl_args(self, audio, header_file):
-        args = ["curl", "-NsS", "--fail-with-body", self.stt["STT_URL"], "-F", f"file=@{audio}",
-                "-F", f"model={self.stt['STT_MODEL']}"]
+    def _curl_args(self, audio, header_file, config_file):
+        # -q first: ignore any .curlrc (an explicit -K still works). -g: no URL globbing ({a,b}, [1-3]) that
+        # would dodge the checked --resolve. The URL comes from the -K file, never argv. Text fields go as
+        # --form-string: with -F a value starting with @ or < would make curl upload a local file.
+        args = ["curl", "-q", "-K", config_file, "-NsS", "-g", "--fail-with-body", "--connect-timeout", "10",
+                "--max-time", str(self.stt.get("STT_MAX_TIME") or MAX_TIME),
+                "--speed-limit", "1", "--speed-time", "300"]
+        if self.stt.get("STT_NOPROXY"):
+            args += ["--noproxy", "*"]
+        if self.stt.get("STT_PROTO"):
+            args += ["--proto", self.stt["STT_PROTO"]]
+        if self.stt.get("STT_RESOLVE"):
+            args += ["--resolve", self.stt["STT_RESOLVE"]]
+        args += ["-F", f"file=@{audio}", "--form-string", f"model={self.stt['STT_MODEL']}"]
         if header_file:
             args += ["-H", f"@{header_file}"]
         return args
 
+    def _curl_env(self):
+        """An account's own STT gets a minimal environment (nothing of the worker's secrets); others keep it."""
+        if self.stt.get("STT_MINIMAL_ENV"):
+            return {"env": {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}}
+        return {}
+
     def _with_auth(self, fn):
-        """Writes the API key to a 0600 temp file (curl -H @file) so it never shows in the process list."""
-        if not self.stt.get("STT_API_KEY"):
-            return fn(None)
-        fd, header_file = tempfile.mkstemp()
+        """Calls fn(header_file, config_file). The API key and extra headers go to one 0600 temp file (curl -H
+        @file) and the URL to a 0600 curl config file (-K): never in argv or logs. Both are removed afterwards."""
+        lines = []
+        if self.stt.get("STT_API_KEY"):
+            lines.append(f"Authorization: Bearer {self.stt['STT_API_KEY']}")
+        extra = validate_headers(dict(self.stt.get("STT_HEADERS") or {}))
+        lines += [f"{name}: {value}" for name, value in extra.items()]
+        created = []
         try:
+            fd, config_file = tempfile.mkstemp()
+            created.append(config_file)
             with os.fdopen(fd, "w") as f:
-                f.write(f"Authorization: Bearer {self.stt['STT_API_KEY']}\n")
-            return fn(header_file)
+                f.write(curl_config_line("url", self.stt["STT_URL"]))
+            header_file = None
+            if lines:
+                fd, header_file = tempfile.mkstemp()
+                created.append(header_file)
+                with os.fdopen(fd, "w") as f:
+                    f.write("\n".join(lines) + "\n")
+            return fn(header_file, config_file)
         finally:
-            os.unlink(header_file)
+            for path in created:
+                os.unlink(path)
 
     def detect_language(self, audio):
         try:
             with tempfile.TemporaryDirectory() as d:
                 sample = str(Path(d) / "sample.m4a")
                 self.extract_audio(audio, sample, extra=("-t", str(SAMPLE_SECONDS)))
-                result = self._with_auth(lambda h: self._run(
-                    self._curl_args(sample, h) + ["-F", "response_format=verbose_json"], stdout=subprocess.PIPE))
+                result = self._with_auth(lambda h, k: self._run(
+                    self._curl_args(sample, h, k) + ["--form-string", "response_format=verbose_json"],
+                    stdout=subprocess.PIPE, **self._curl_env()))
                 return language_code(json.loads(result.stdout).get("language"))
         except Exception as error:  # detection is best-effort
             self.log(f"detecção de idioma falhou: {error}")
             return None
 
     def transcribe(self, audio, part, language):
-        def call(header_file):
-            args = self._curl_args(audio, header_file)
+        def call(header_file, config_file):
+            args = self._curl_args(audio, header_file, config_file)
             if language:
-                args += ["-F", f"language={language}"]
+                args += ["--form-string", f"language={language}"]
             with open(part, "w") as out:
                 if self.stt["STT_STREAM"] == "true":
-                    proc = subprocess.Popen(args + ["-F", "stream=true"], stdin=subprocess.DEVNULL,
-                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    proc = subprocess.Popen(args + ["--form-string", "stream=true"], stdin=subprocess.DEVNULL,
+                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                            **self._curl_env())
                     parsed = sse_to_text.main(proc.stdout, out)
                     if parsed != 0:
                         proc.kill()  # error event: stop curl instead of waiting for the rest of the stream
@@ -155,7 +241,7 @@ class Steps:
                     if code != 0 or parsed != 0:
                         raise RuntimeError(f"transcrição falhou (curl {code}): {stderr.strip()[:300]}")
                 else:
-                    self._run(args + ["-F", "response_format=text"], stdout=out)
+                    self._run(args + ["--form-string", "response_format=text"], stdout=out, **self._curl_env())
         self._with_auth(call)
 
     def upload(self, path):
@@ -246,7 +332,12 @@ def main(argv):
         return 2
     video = args[0]
     meeting = meeting or meeting_from_filename(video)
-    stt = load_stt_config()
+    try:
+        stt = load_stt_config()
+    except ValueError as error:
+        print(str(error), file=sys.stderr)
+        notify(str(error))
+        return 2
     storage = webhooks.load_config().get("storage") or None
     base = str(Path(video).with_suffix(""))
 

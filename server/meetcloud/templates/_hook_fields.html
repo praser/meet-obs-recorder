@@ -1,0 +1,14 @@
+<label>URL <input type="url" name="url" required maxlength="2000" value="{{ url or '' }}" placeholder="https://exemplo.com/webhook"></label>
+<label>Método
+  <select name="method">
+    {% for m in methods %}<option value="{{ m }}"{% if m == method %} selected{% endif %}>{{ m }}</option>{% endfor %}
+  </select>
+</label>
+<fieldset class="events">
+  <legend>Eventos</legend>
+  <label><input type="checkbox" name="events" value="*"{% if "*" in selected %} checked{% endif %}> Todos (*)</label>
+  {% for e in events %}<label><input type="checkbox" name="events" value="{{ e }}"{% if e in selected %} checked{% endif %}> {{ e }}</label>{% endfor %}
+</fieldset>
+<label>Cabeçalhos (um por linha, Nome: valor)
+  <textarea name="headers" autocomplete="off" placeholder="Authorization: Bearer ..."></textarea>
+</label>

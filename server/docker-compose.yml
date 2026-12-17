@@ -1,0 +1,47 @@
+# Serviço de pós-processamento: web (API + painel) e worker (um trabalho por vez).
+# Os dois compartilham o volume `data` (SQLite em WAL) e `tmp` (vídeo + áudio de um trabalho:
+# reserve >= 10 GB livres no disco do Docker; um vídeo de 3 GB ocupa ~3,2 GB). Só o worker
+# entrega webhooks (hooks.run_due): não suba um segundo worker.
+# Uso:  cp .env.example .env && chmod 600 .env  (editar)  &&  docker compose up -d --build
+# Contexto de build = raiz do repositório (a imagem copia host/ e server/).
+x-app: &app
+  build:
+    context: ..
+    dockerfile: server/Dockerfile
+  image: meet-cloud:local
+  env_file: .env
+  restart: unless-stopped
+  volumes:
+    - data:/data
+    - tmp:/work
+
+services:
+  web:
+    <<: *app
+    # --timeout-keep-alive > 300 s: o envio de partes de 64 MB por conexões lentas não é cortado.
+    # O filtro que tira o token do log de acesso é instalado pelo main(): deixe o access log ligado.
+    command:
+      - uvicorn
+      - --factory
+      - meetcloud.app:main
+      - --host=0.0.0.0
+      - --port=8080
+      - --proxy-headers
+      - --forwarded-allow-ips=${FORWARDED_ALLOW_IPS:?defina FORWARDED_ALLOW_IPS no .env}
+      - --timeout-keep-alive=305
+    ports:
+      - "${BIND:-0.0.0.0}:8080:8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8080/entrar', timeout=4)"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+
+  worker:
+    <<: *app
+    command: ["python", "-m", "meetcloud.worker"]
+    stop_grace_period: 30s
+
+volumes:
+  data:
+  tmp:

@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}Reuniões — Meet{% endblock %}
+{% block content %}
+<h1>Reuniões</h1>
+<table>
+  <thead><tr><th>Data</th><th>Sala</th><th>Status</th><th>Idioma</th><th>Arquivos</th></tr></thead>
+  <tbody>
+  {% for m in meetings %}
+    <tr>
+      <td><a href="/reunioes/{{ m.row.id | urlencode }}">{{ m.row.created_at | int | timestamp }}</a></td>
+      <td>{{ m.row.room or "—" }}</td>
+      <td>{{ statuses.get(m.row.status, m.row.status) }}</td>
+      <td>{{ m.row.language or "—" }}</td>
+      <td>
+        {% for kind in m.files %}<a href="/reunioes/{{ m.row.id | urlencode }}/arquivo/{{ kind }}">{{ kind_label[kind] }}</a>{% if not loop.last %} · {% endif %}{% else %}<span class="muted">—</span>{% endfor %}
+      </td>
+    </tr>
+  {% else %}
+    <tr><td colspan="5">Nenhuma reunião ainda.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endblock %}

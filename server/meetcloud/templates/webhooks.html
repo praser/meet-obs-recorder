@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block title %}Webhooks — Meet{% endblock %}
+{% block content %}
+<h1>Webhooks</h1>
+{% if error %}<div class="error">{{ error }}</div>{% endif %}
+{% if new_secret %}
+<div class="notice">
+  <p>Segredo do webhook (assina o cabeçalho <code>X-Meet-Signature</code>). Copie agora: ele não será mostrado novamente.</p>
+  <p><code class="secret">{{ new_secret }}</code></p>
+</div>
+{% endif %}
+<table>
+  <thead><tr><th>URL</th><th>Método</th><th>Eventos</th><th>Segredo</th><th>Cabeçalhos</th><th></th></tr></thead>
+  <tbody>
+  {% for h in hooks %}
+    <tr>
+      <td>{{ h.row.url }}</td>
+      <td>{{ h.row.method }}</td>
+      <td>{{ h.events | join(", ") }}</td>
+      <td>{% if h.has_secret %}definido{% else %}não definido{% endif %}</td>
+      <td>{% for name in h.header_names %}{{ name }}: {{ mask }}{% if not loop.last %}<br>{% endif %}{% else %}—{% endfor %}</td>
+      <td>
+        <a href="/webhooks/{{ h.row.id }}">Editar</a>
+        <form method="post" action="/webhooks/{{ h.row.id }}/segredo">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <button type="submit">Novo segredo</button>
+        </form>
+        <form method="post" action="/webhooks/{{ h.row.id }}/apagar" onsubmit="return confirm('Apagar este webhook?')">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <button type="submit" class="danger">Apagar</button>
+        </form>
+      </td>
+    </tr>
+  {% else %}
+    <tr><td colspan="6">Nenhum webhook.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+<h2>Novo webhook</h2>
+<form method="post" action="/webhooks">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  {% set url = form.get("url") %}{% set method = form.get("method", "POST") %}{% set selected = ["*"] %}
+  {% include "_hook_fields.html" %}
+  <button type="submit">Criar webhook</button>
+</form>
+{% endblock %}

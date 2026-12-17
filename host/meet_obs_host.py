@@ -8,6 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import cloud
 import webhooks
 
 TRANSCRIBE_SCRIPT = Path(__file__).resolve().parents[1] / "transcribe.sh"
@@ -75,10 +76,29 @@ def _post_process(path, meeting, popen):
     return {"ok": True}
 
 
+def _cloud_post_process(path, meeting, spawn_cloud):
+    if not Path(path).is_file():
+        return {"ok": False, "error": f"arquivo não encontrado: {path}"}
+    args = [str(path)]
+    if meeting:
+        args += ["--meeting-json", json.dumps(meeting)]
+    spawn_cloud("upload", args, None)
+    return {"ok": True}
+
+
 def handle(msg, *, config_path=CONFIG_PATH, run=subprocess.run, popen=subprocess.Popen,
-           spawn_emit=webhooks.spawn_emit):
+           spawn_emit=webhooks.spawn_emit, load_cloud=None, spawn_cloud=None, log=None):
+    # Resolved at call time (not bound as defaults) so tests can patch the module attributes.
+    load_cloud = load_cloud or cloud.load_config
+    spawn_cloud = spawn_cloud or cloud.spawn
+    log = log or cloud.log_line
     try:
         cmd = msg.get("cmd")
+        cloud_cfg = None
+        if cmd in ("emit", "post-process", "cloud-flush"):
+            cloud_cfg = load_cloud()
+            if cloud_cfg and cmd == "post-process":  # once per recording, not on every emit/flush
+                log("cloud.env presente: webhooks.json e stt.env locais ignorados")
         if cmd == "get-config":
             return _get_config(config_path)
         if cmd == "is-obs-running":
@@ -93,12 +113,23 @@ def handle(msg, *, config_path=CONFIG_PATH, run=subprocess.run, popen=subprocess
             return {"ok": True}
         if cmd == "rename":
             return _rename(msg.get("path", ""), msg.get("base", ""))
+        if cmd == "cloud-flush":
+            if cloud_cfg:
+                spawn_cloud("flush", [], None)
+            return {"ok": True}
+        if cmd == "emit" and cloud_cfg:
+            spawn_cloud("event", [msg["event"]], json.dumps(msg.get("data") or {}, ensure_ascii=False))
+            return {"ok": True}
+        if cmd == "post-process" and cloud_cfg:
+            return _cloud_post_process(msg.get("path", ""), msg.get("meeting"), spawn_cloud)
         if cmd == "emit":
             spawn_emit(msg["event"], msg.get("data") or {})
             return {"ok": True}
         if cmd == "post-process":
             return _post_process(msg.get("path", ""), msg.get("meeting"), popen)
         return {"ok": False, "error": f"comando desconhecido: {cmd}"}
+    except cloud.ConfigError as error:
+        return {"ok": False, "error": str(error)}
     except Exception as error:  # report every failure to the extension instead of crashing
         return {"ok": False, "error": str(error)}
 

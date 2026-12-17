@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block title %}Entrar — Meet{% endblock %}
+{% block content %}
+<h1>Entrar</h1>
+<p>Informe seu e-mail e enviaremos um link de acesso.</p>
+<form method="post" action="/entrar">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label>E-mail <input type="email" name="email" required autocomplete="email"></label>
+  <button type="submit">Enviar link</button>
+</form>
+{% endblock %}

@@ -28,6 +28,9 @@ export function createHostBridge(sendNativeMessage = (name, msg) => chrome.runti
     async emit(event, data) {
       await send({ cmd: 'emit', event, data });
     },
+    async cloudFlush() {
+      await send({ cmd: 'cloud-flush' });
+    },
     async rename(path, base) {
       return { path: (await send({ cmd: 'rename', path, base })).path };
     },

@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}Reunião {{ meeting.room }} — Meet{% endblock %}
+{% block content %}
+<p><a href="/">← Reuniões</a></p>
+<h1>Reunião {{ meeting.room or meeting.id }}</h1>
+<table>
+  <tr><th>Data</th><td>{{ meeting.created_at | int | timestamp }}</td></tr>
+  <tr><th>Sala</th><td>{{ meeting.room or "—" }}</td></tr>
+  <tr><th>Status</th><td>{{ statuses.get(meeting.status, meeting.status) }}</td></tr>
+  <tr><th>Idioma</th><td>{{ meeting.language or "—" }}</td></tr>
+  <tr><th>Arquivo original</th><td>{{ meeting.mac_path or "—" }}</td></tr>
+</table>
+<h2>Arquivos</h2>
+<ul>
+  {% for kind in files %}<li><a href="/reunioes/{{ meeting.id | urlencode }}/arquivo/{{ kind }}">{{ kind_label[kind] }}</a></li>{% else %}<li class="muted">Nenhum arquivo disponível.</li>{% endfor %}
+</ul>
+<h2>Apagar</h2>
+<p class="muted">Remove o vídeo, o áudio e a transcrição do armazenamento. Não dá para desfazer. Não é possível apagar enquanto a reunião está em processamento.</p>
+<form method="post" action="/reunioes/{{ meeting.id | urlencode }}/apagar" onsubmit="return confirm('Apagar esta reunião e seus arquivos?')">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit" class="danger">Apagar reunião</button>
+</form>
+{% endblock %}
