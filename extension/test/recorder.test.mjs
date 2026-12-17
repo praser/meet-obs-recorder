@@ -40,7 +40,9 @@ function fakeHost({ running = true, postError = null } = {}) {
     async launchObs() { host.log.push('launch'); },
     async quitObs() { host.log.push('quit'); },
     async rename(path, base) { host.log.push(['rename', path, base]); return { path: `/rec/${base}.mkv` }; },
-    async postProcess(path) { host.log.push(['post', path]); if (postError) throw new Error(postError); },
+    async postProcess(path, meeting) { host.log.push(['post', path]); host.postMeeting = meeting; if (postError) throw new Error(postError); },
+    events: [],
+    async emit(event, data) { host.events.push([event, data]); if (host.emitError) throw new Error('webhook down'); },
   };
   return host;
 }
@@ -231,4 +233,56 @@ test('transcription start failure notifies and still quits OBS', async () => {
   await rec.tabLeft(1);
   assert.deepEqual(notes, ['Falha ao iniciar a transcrição: sem script']);
   assert.equal(host.log.at(-1), 'quit');
+});
+
+const names = (host) => host.events.map((e) => e[0]);
+
+test('emits lifecycle events in chronological order with one meeting id', async () => {
+  const { rec, host } = setup();
+  await rec.tabInCall(1, 'abc-defg-hij');
+  await rec.tabLeft(1);
+  assert.deepEqual(names(host), ['meeting.started', 'recording.started', 'meeting.finished', 'recording.finished']);
+  const ids = new Set(host.events.map(([, d]) => d.meeting.id));
+  assert.equal(ids.size, 1);
+  const meeting = host.events[0][1].meeting;
+  assert.match(meeting.id, /^abc-defg-hij_2026-12-17T14:03:22[+-]\d\d:\d\d$/);
+  assert.equal(meeting.room, 'abc-defg-hij');
+  assert.equal(meeting.url, 'https://meet.google.com/abc-defg-hij');
+  const finished = host.events[3][1];
+  assert.deepEqual(finished.files.video, { path: '/rec/2026-12-17 14-03 Meet abc-defg-hij.mkv', url: null });
+  assert.deepEqual(host.postMeeting, meeting);
+});
+
+test('manual recording emits only meeting events', async () => {
+  const { rec, host } = setup({ obs: fakeObs({ recordActive: true }) });
+  await rec.tabInCall(1, 'abc-defg-hij');
+  await rec.tabLeft(1);
+  assert.deepEqual(names(host), ['meeting.started', 'meeting.finished']);
+});
+
+test('start failure emits recording.failed with message', async () => {
+  const { rec, host } = setup({ obs: fakeObs({ connectFailures: Infinity }), host: fakeHost({ running: false }) });
+  await rec.tabInCall(1, 'abc-defg-hij');
+  const failed = host.events.find(([e]) => e === 'recording.failed');
+  assert.equal(failed[1].error.message, 'Não foi possível conectar ao OBS. A reunião não está sendo gravada.');
+  assert.equal(failed[1].meeting.room, 'abc-defg-hij');
+});
+
+test('stop failure emits recording.failed with message', async () => {
+  const { rec, host } = setup({ obs: fakeObs({ stopError: 'OBS fechado' }) });
+  await rec.tabInCall(1, 'abc-defg-hij');
+  await rec.tabLeft(1);
+  const failed = host.events.find(([e]) => e === 'recording.failed');
+  assert.equal(failed[1].error.message, 'OBS fechado');
+  assert.ok(!names(host).includes('recording.finished'));
+});
+
+test('webhook errors do not change the flow', async () => {
+  const host = fakeHost();
+  host.emitError = true;
+  const { rec, obs } = setup({ host });
+  await rec.tabInCall(1, 'abc-defg-hij');
+  await rec.tabLeft(1);
+  assert.equal(rec.state, 'idle');
+  assert.ok(types(obs).includes('StopRecord'));
 });

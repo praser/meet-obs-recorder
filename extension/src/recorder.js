@@ -8,6 +8,21 @@ const FINALIZE_POLLS = 10;
 const MSG_CONNECT_FAIL = 'Não foi possível conectar ao OBS. A reunião não está sendo gravada.';
 const MSG_SCENE_MISSING = `Cena "${SCENE_NAME}" não encontrada no OBS; gravando a cena atual.`;
 
+const pad = (n) => String(n).padStart(2, '0');
+
+// Local time with offset, e.g. 2026-12-17T14:03:22-03:00.
+export function isoLocal(date) {
+  const offset = -date.getTimezoneOffset();
+  const sign = offset >= 0 ? '+' : '-';
+  const abs = Math.abs(offset);
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:` +
+    `${pad(date.getMinutes())}:${pad(date.getSeconds())}${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`;
+}
+
+export function makeMeeting(room, joinedAt) {
+  return { id: `${room}_${isoLocal(joinedAt)}`, room, url: `https://meet.google.com/${room}` };
+}
+
 export function createRecorder({
   obs, host, notify,
   now = () => new Date(),
@@ -20,8 +35,9 @@ export function createRecorder({
   let launchedByUs = false;
   let startedAt = null;
   let room = null;
+  let meeting = null;
   let startBlocked = false;
-  const tabs = new Map(); // tabId -> { room, lastPing }
+  const tabs = new Map(); // tabId -> { room, lastPing, meeting }
 
   if (snapshot) {
     // A transition interrupted by a worker restart: 'stopping' retries the stop,
@@ -31,11 +47,19 @@ export function createRecorder({
     launchedByUs = !!snapshot.launchedByUs;
     startedAt = snapshot.startedAt;
     room = snapshot.room;
+    meeting = snapshot.meeting ?? null;
     for (const [id, tab] of Object.entries(snapshot.tabs ?? {})) tabs.set(Number(id), tab);
   }
 
   const persist = () =>
-    saveSnapshot({ state, mode, launchedByUs, startedAt, room, tabs: Object.fromEntries(tabs) }).catch(() => {});
+    saveSnapshot({ state, mode, launchedByUs, startedAt, room, meeting, tabs: Object.fromEntries(tabs) }).catch(() => {});
+
+  // Webhooks are fire-and-forget: they never delay or break recording.
+  const fire = (event, data) => {
+    try {
+      Promise.resolve(host.emit?.(event, data)).catch(() => {});
+    } catch {}
+  };
 
   function toIdle() {
     state = 'idle';
@@ -43,6 +67,7 @@ export function createRecorder({
     launchedByUs = false;
     startedAt = null;
     room = null;
+    meeting = null;
   }
 
   async function connectWithLaunch(config) {
@@ -73,11 +98,12 @@ export function createRecorder({
   async function start() {
     state = 'starting';
     launchedByUs = false;
-    room = tabs.values().next().value.room;
+    ({ room, meeting } = tabs.values().next().value);
     await persist();
     try {
       if (!obs.connected && !(await connectWithLaunch(await host.getConfig()))) {
         notify(MSG_CONNECT_FAIL);
+        fire('recording.failed', { meeting, error: { message: MSG_CONNECT_FAIL } });
         startBlocked = true;
         toIdle();
         return;
@@ -98,8 +124,10 @@ export function createRecorder({
       mode = 'auto';
       startedAt = now().toISOString();
       state = 'recording';
+      fire('recording.started', { meeting });
     } catch (error) {
       notify(`Falha ao iniciar a gravação: ${error.message}`);
+      fire('recording.failed', { meeting, error: { message: error.message } });
       startBlocked = true;
       toIdle();
     } finally {
@@ -120,8 +148,9 @@ export function createRecorder({
           await sleep(RETRY_DELAY_MS);
         }
         const renamed = await host.rename(outputPath, formatRecordingName(new Date(startedAt), room));
+        fire('recording.finished', { meeting, files: { video: { path: renamed.path, url: null } } });
         try {
-          await host.postProcess(renamed.path);
+          await host.postProcess(renamed.path, meeting);
         } catch (error) {
           notify(`Falha ao iniciar a transcrição: ${error.message}`);
         }
@@ -132,6 +161,7 @@ export function createRecorder({
       }
     } catch (error) {
       notify(`Falha ao finalizar a gravação: ${error.message}`);
+      fire('recording.failed', { meeting, error: { message: error.message } });
     } finally {
       toIdle();
       await persist();
@@ -154,8 +184,14 @@ export function createRecorder({
       return state;
     },
     tabInCall(tabId, tabRoom) {
-      if (!tabs.has(tabId)) startBlocked = false;
-      tabs.set(tabId, { room: tabRoom, lastPing: now().getTime() });
+      const existing = tabs.get(tabId);
+      let tabMeeting = existing?.meeting;
+      if (!existing) {
+        startBlocked = false;
+        tabMeeting = makeMeeting(tabRoom, now());
+        fire('meeting.started', { meeting: tabMeeting });
+      }
+      tabs.set(tabId, { room: tabRoom, lastPing: now().getTime(), meeting: tabMeeting });
       persist();
       return kick();
     },
@@ -168,12 +204,22 @@ export function createRecorder({
       return chain;
     },
     tabLeft(tabId) {
-      if (tabs.delete(tabId)) persist();
+      const tab = tabs.get(tabId);
+      if (tab) {
+        tabs.delete(tabId);
+        fire('meeting.finished', { meeting: tab.meeting });
+        persist();
+      }
       return kick();
     },
     checkTimeouts() {
       const limit = now().getTime() - PING_TIMEOUT_MS;
-      for (const [id, tab] of tabs) if (tab.lastPing < limit) tabs.delete(id);
+      for (const [id, tab] of tabs) {
+        if (tab.lastPing < limit) {
+          tabs.delete(id);
+          fire('meeting.finished', { meeting: tab.meeting });
+        }
+      }
       persist();
       return kick();
     },
