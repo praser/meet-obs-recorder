@@ -12,9 +12,9 @@ Grava automaticamente no OBS toda chamada do Google Meet feita no Google Chrome 
 ## Transcrição
 
 Ao fim de cada gravação automática, o `transcribe.sh` roda em segundo plano e gera, ao lado do vídeo e
-com o mesmo nome, o áudio mono (`.m4a`) e a transcrição (`.txt`) feita em `stt.praser.nl`
-(faster-whisper large-v3, idioma detectado automaticamente). Um aviso do macOS mostra "Transcrição pronta" ou
-"Falha na transcrição"; em caso de falha o erro fica em `<nome>.log`. Se o `.txt` já existir, nada é refeito.
+com o mesmo nome, o áudio mono (`.m4a`) e a transcrição (`.txt`). Um aviso do macOS mostra
+"Transcrição pronta" ou "Falha na transcrição"; em caso de falha o erro fica em `<nome>.log`.
+Se o `.txt` já existir, nada é refeito.
 
 Para qualquer outro vídeo (gravação manual, download do Meet):
 
@@ -22,8 +22,50 @@ Para qualquer outro vídeo (gravação manual, download do Meet):
 ./transcribe.sh ~/Downloads/arquivo.mp4
 ```
 
-Outro servidor: `STT_URL=https://.../v1/audio/transcriptions ./transcribe.sh video.mp4`.
-Forçar o idioma: `STT_LANGUAGE=pt ./transcribe.sh video.mp4`.
+### Serviço de transcrição
+
+Funciona com qualquer serviço no formato da API da OpenAI (`POST /v1/audio/transcriptions`).
+A configuração fica em `~/.config/meet-obs-recorder/stt.env` (criado pelo `install.sh`, permissão 600,
+fora do repositório). O arquivo é lido, não executado. Variáveis de ambiente com o mesmo nome têm
+prioridade (útil para um teste: `STT_LANGUAGE=pt ./transcribe.sh video.mov`); `STT_CONFIG` aponta
+outro arquivo.
+
+| Chave | Significado |
+|---|---|
+| `STT_URL` | endpoint `.../v1/audio/transcriptions` |
+| `STT_MODEL` | modelo do serviço |
+| `STT_API_KEY` | chave (enviada como `Authorization: Bearer`); vazio = sem autenticação |
+| `STT_STREAM` | `true` = resposta em stream (SSE); `false` = texto de uma vez |
+| `STT_LANGUAGE` | vazio = o serviço detecta; ou `pt`, `en`… |
+
+Speaches (padrão):
+
+```
+STT_URL=https://stt.praser.nl/v1/audio/transcriptions
+STT_MODEL=Systran/faster-whisper-large-v3
+STT_STREAM=true
+```
+
+OpenAI:
+
+```
+STT_URL=https://api.openai.com/v1/audio/transcriptions
+STT_MODEL=gpt-4o-transcribe
+STT_API_KEY=sk-...
+STT_STREAM=true          # com whisper-1 use false
+```
+
+Groq:
+
+```
+STT_URL=https://api.groq.com/openai/v1/audio/transcriptions
+STT_MODEL=whisper-large-v3
+STT_API_KEY=gsk_...
+STT_STREAM=false
+```
+
+Serviços na nuvem costumam limitar o arquivo a 25 MB, o que dá cerca de 1 h 10 min de áudio no
+formato gerado (mono, 48 kbit/s).
 
 ## Requisitos
 

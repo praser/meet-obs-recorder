@@ -56,7 +56,28 @@ manifest = {
 open(path, "w").write(json.dumps(manifest, indent=2))
 PY
 
+# 4. Configuração do serviço de transcrição (formato OpenAI). Nunca sobrescreve.
+STT_ENV="$HOME/.config/meet-obs-recorder/stt.env"
+if [[ ! -e $STT_ENV ]]; then
+  mkdir -p "${STT_ENV:h}"
+  (umask 077; cat > "$STT_ENV" <<'CFG'
+# Serviço de transcrição: qualquer API no formato OpenAI (/v1/audio/transcriptions).
+# Exemplos no README. Variáveis de ambiente com o mesmo nome têm prioridade.
+STT_URL=https://stt.praser.nl/v1/audio/transcriptions
+STT_MODEL=Systran/faster-whisper-large-v3
+# Chave da API (vazio = sem autenticação).
+STT_API_KEY=
+# true = resposta em stream (SSE); false = texto de uma vez (ex.: Groq, whisper-1 da OpenAI).
+STT_STREAM=true
+# Vazio = o serviço detecta o idioma. Ex.: pt, en.
+STT_LANGUAGE=
+CFG
+  )
+  chmod 600 "$STT_ENV"
+fi
+
 print "Instalado. Próximos passos:
   1. Chrome → chrome://extensions → ative o Modo do desenvolvedor → Carregar sem compactação → $ROOT/extension
      (o ID mostrado deve ser $EXT_ID)
-  2. No OBS, crie a cena \"Reunião\" (veja o README)."
+  2. No OBS, crie a cena \"Reunião\" (veja o README).
+  3. Serviço de transcrição: $STT_ENV"
