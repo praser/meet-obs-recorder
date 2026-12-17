@@ -42,6 +42,14 @@ Anti-objetivos
 - Contas: autocadastro **por convite**; **sem senha**, login por link no e-mail.
 - E-mail: **Resend**.
 - **Os vídeos também são enviados** ao servidor.
+- **SeaweedFS:** está sendo criado em outra sessão. Este projeto assume que ele existe (testes usam um
+  SeaweedFS em Docker local); **no fim, pedir ao dono para configurar** bucket e identidade do serviço.
+- **Endereços internos bloqueados para todos:** webhooks e S3 pessoal não podem apontar para endereços
+  privados, loopback, link-local ou o próprio homelab — nem os do dono (o n8n é chamado pelo endereço
+  público). Checado no cadastro **e** a cada envio, após resolver o DNS (evita troca de DNS entre a
+  checagem e o envio); redirecionamentos não são seguidos.
+- **Vídeo pelo túnel Cloudflare: risco aceito.** Envio e download de vídeo passam pelo túnel; se a
+  Cloudflare reclamar, muda-se depois.
 
 ## Abordagens consideradas
 
@@ -137,6 +145,20 @@ Anti-objetivos
 - Bucket e identidade do serviço no SeaweedFS; disco temporário do worker dimensionado para um vídeo de
   3 GB mais áudio.
 - Registros DNS do Resend no Cloudflare (dono).
+
+## Respostas a pontos do revisor (calls do Claude)
+
+- **Base:** `feat/cloud` sai de `feat/webhooks` (PR #5, ainda não mesclado); o código compartilhado vem de lá.
+- **Speaches** já responde em `stt.praser.nl` (verificado em 17/12/2026).
+- **Mac sem acesso ao serviço:** eventos `meeting.*`/`recording.*` vão para uma caixa de saída em disco
+  (`~/Library/Application Support/meet-obs-recorder/outbox/`) e são reenviados com o `timestamp` original
+  na próxima vez que o ajudante rodar; descartados após 7 dias. Com `cloud.env` presente, o
+  `webhooks.json` e o `stt.env` locais são **ignorados** (o ajudante avisa no log); não há migração automática.
+- **Configurações por usuário vs. do servidor:** URL e modelo do STT são do servidor (GPU única, um
+  trabalho por vez). Por usuário: idioma fixo opcional (vazio = detectar), webhooks, S3 pessoal.
+- **`files.*.path` nos webhooks do servidor:** `video.path` = caminho original no Mac (enviado no início
+  do upload); `audio.path` e `transcript.path` = `null`. Os `url` são os links do serviço (ou do S3 pessoal).
+- **Conta desativada:** dados mantidos; o dono pode apagá-los à parte no painel.
 
 ## Escolhas técnicas (calls do Claude)
 
