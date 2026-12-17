@@ -139,6 +139,7 @@ def _delete_one(conn, s3, storage, user_id, meeting_id, now):
         with _tx(conn):
             conn.execute("DELETE FROM jobs WHERE user_id=? AND meeting_id=?", (user_id, meeting_id))
             conn.execute("DELETE FROM uploads WHERE user_id=? AND meeting_id=?", (user_id, meeting_id))
+            conn.execute("DELETE FROM deliveries WHERE user_id=? AND meeting_id=?", (user_id, meeting_id))
             conn.execute("DELETE FROM meetings WHERE user_id=? AND id=?", (user_id, meeting_id))
     except Exception as exc:  # qualquer falha: solta a marca e devolve o job (a remoção é idempotente)
         log.error("falha ao apagar reunião (%s)", type(exc).__name__)
@@ -411,6 +412,8 @@ async def _read_stt_form(request, form):
             raise ValueError("Informe a URL do seu serviço de transcrição.")
         if not model or len(model) > 200:
             raise ValueError("Informe o modelo.")
+        if not hooks.valid_model(model):
+            raise ValueError("Modelo inválido: use só letras, números e . _ : / + - (começando por letra ou número).")
         if len(key) > 1000 or any(c in key for c in "\r\n\0"):
             raise ValueError("Chave inválida (sem quebra de linha ou caracteres nulos).")
         allow = settings.ALLOW_PRIVATE_WEBHOOKS_FOR_TESTS
@@ -507,4 +510,5 @@ async def delete_user_data(request: Request, user_id: int, user=Depends(auth.req
         await _delete_meetings(request, user_id, ids)
     except Refused as refused:
         return _error(request, user, "Não foi possível apagar", refused.message, refused.status)
+    conn.execute("DELETE FROM deliveries WHERE user_id=?", (user_id,))  # inclusive as sem reunião (eventos do Mac)
     return RedirectResponse("/dono", status_code=303)

@@ -96,6 +96,18 @@ def _refuse_if_deleting(conn, user_id, meeting_id):
         raise HTTPException(409, "reunião está sendo apagada")
 
 
+CONFLICT = "esta reunião já tem outro arquivo enviado ou em processamento"
+
+
+def _conflicts(conn, user_id, meeting_id, key, size):
+    """Um envio NOVO disputaria a reunião: já há outro vídeo completo (outro nome ou tamanho) ou um job na fila/rodando."""
+    other = conn.execute("SELECT 1 FROM uploads WHERE user_id=? AND meeting_id=? AND status='complete' "
+                         "AND (key<>? OR size<>?) LIMIT 1", (user_id, meeting_id, key, size)).fetchone()
+    job = conn.execute("SELECT 1 FROM jobs WHERE user_id=? AND meeting_id=? AND status IN ('queued', 'processing') "
+                       "LIMIT 1", (user_id, meeting_id)).fetchone()
+    return other is not None or job is not None
+
+
 def _status_of(row):
     return sorted(int(n) for n in json.loads(row["parts_json"]))
 
@@ -134,6 +146,8 @@ async def start_upload(request: Request, user=Depends(auth.api_user), conn=Depen
         if done is not None:  # reinício depois de completo: nada novo (sem multipart, job ou evento)
             return {"upload_id": done["id"], "part_size": done["part_size"], "status": "complete",
                     "parts": _status_of(done)}
+        if _conflicts(conn, user["id"], meeting_id, key, size):
+            raise HTTPException(409, CONFLICT)
     if existing is None:
         try:
             s3_upload_id = await run_in_threadpool(s3.create_multipart, settings.storage, key)
@@ -145,17 +159,22 @@ async def start_upload(request: Request, user=Depends(auth.api_user), conn=Depen
             with contextlib.suppress(Exception):
                 await run_in_threadpool(s3.abort_multipart, settings.storage, key, s3_upload_id)
         else:
-            refused = False
+            refused = None
             with _tx(conn):
                 try:
                     _refuse_if_deleting(conn, user["id"], meeting_id)
-                except HTTPException:
-                    refused = True
-                else:
+                except HTTPException as error:
+                    refused = error.detail
+                if refused is None and _conflicts(conn, user["id"], meeting_id, key, size):
+                    refused = CONFLICT  # outro envio completou no meio tempo
+                if refused is None:
+                    # Nunca devolve a 'uploading' uma reunião já na fila, em processamento ou concluída.
                     conn.execute(
                         "INSERT INTO meetings(id, user_id, room, url, mac_path, status, created_at) "
                         "VALUES (?,?,?,?,?, 'uploading', ?) ON CONFLICT(user_id, id) DO UPDATE SET "
-                        "room=excluded.room, url=excluded.url, mac_path=excluded.mac_path, status='uploading'",
+                        "room=excluded.room, url=excluded.url, mac_path=excluded.mac_path, status=CASE "
+                        "WHEN meetings.status IN ('queued', 'processing', 'done') THEN meetings.status "
+                        "ELSE 'uploading' END",
                         (meeting_id, user["id"], room, url, mac_path, now))
                     cur = conn.execute(
                         "INSERT INTO uploads(user_id, meeting_id, key, s3_upload_id, size, part_size, updated_at) "
@@ -166,7 +185,7 @@ async def start_upload(request: Request, user=Depends(auth.api_user), conn=Depen
             if refused:  # fora da transação: o S3 não roda com o bloqueio de escrita
                 with contextlib.suppress(Exception):
                     await run_in_threadpool(s3.abort_multipart, settings.storage, key, s3_upload_id)
-                raise HTTPException(409, "reunião está sendo apagada")
+                raise HTTPException(409, refused)
             return {"upload_id": cur.lastrowid, "part_size": PART_SIZE, "status": "open", "parts": []}
     return {"upload_id": existing["id"], "part_size": existing["part_size"], "status": "open",
             "parts": _status_of(existing)}
@@ -224,14 +243,14 @@ async def put_part(upload_id: int, n: int, request: Request, user=Depends(auth.a
     if row["status"] != "open":
         raise HTTPException(409, "envio não está aberto")
     _refuse_if_deleting(conn, user["id"], row["meeting_id"])
-    part_size = PART_SIZE
+    part_size = row["part_size"]  # o do próprio envio (o mesmo que o complete usa), não a constante atual
     total = _total_parts(row["size"], part_size)
     if not 1 <= n <= total:
         raise _bad("número de parte fora do intervalo")
     length = request.headers.get("content-length")
     if length is None:
         raise HTTPException(411, "Content-Length obrigatório")
-    if not length.isdigit():
+    if not (length.isascii() and length.isdigit()):  # '²'.isdigit() é True mas int('²') falha
         raise _bad("Content-Length inválido")
     length = int(length)
     if length > part_size:

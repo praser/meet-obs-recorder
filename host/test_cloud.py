@@ -169,6 +169,22 @@ class CloudTest(unittest.TestCase):
         self.assertEqual(list(self.state.glob("*.json")), [])
         self.assertTrue(self.video.exists())
 
+    def test_conflicting_upload_409_is_permanent_no_retry(self):
+        api = FakeApi()
+        real = api.__call__
+
+        def http(method, path, headers=None, body=None):
+            if method == "POST" and path == "/api/uploads":
+                api.calls.append((method, path))
+                return 409, {"error": "esta reunião já tem outro arquivo enviado ou em processamento"}
+            return real(method, path, headers, body)
+        with self.assertRaises(c.UploadFailed):
+            self.upload(http)
+        self.assertEqual(self.sleeps, [])
+        self.assertEqual(api.calls, [("POST", "/api/uploads")])
+        self.assertEqual(list(self.state.glob("*.json")), [])
+        self.assertTrue(self.video.exists())
+
     def test_complete_missing_resends_those_parts(self):
         api = FakeApi()
         dropped = []
@@ -536,3 +552,4 @@ class RealHttpTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

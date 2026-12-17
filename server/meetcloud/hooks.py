@@ -49,6 +49,15 @@ def _parse(url):
     return parts, port or (443 if parts.scheme == "https" else 80)
 
 
+_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/+-]{0,199}")
+DELIVERY_TTL = 7 * 86400  # entregas concluídas/falhas guardam sala, URLs e links de 7 dias: somem depois disso
+
+
+def valid_model(model):
+    """Nome de modelo seguro para o curl: começa com letra/número (nada de @, < ou -) e só [A-Za-z0-9._:/+-]."""
+    return isinstance(model, str) and _MODEL.fullmatch(model) is not None
+
+
 _LDH_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 
 
@@ -150,9 +159,18 @@ def send(method, url, headers, body, *, resolve=socket.getaddrinfo, connect=_def
     raise last or OSError("sem conexão")
 
 
+def _meeting_id(data):
+    meeting = data.get("meeting") if isinstance(data, dict) else None
+    mid = meeting.get("id") if isinstance(meeting, dict) else None
+    return mid if isinstance(mid, str) else None
+
+
 def emit(conn, user_id, event, data, *, now):
-    """Queues one delivery per webhook of the user that matches the event (data's own timestamp wins)."""
+    """Queues one delivery per webhook of the user that matches the event (data's own timestamp wins).
+
+    Each delivery records the meeting id (when the data has one) so deleting a meeting removes them."""
     body = None
+    meeting_id = _meeting_id(data)
     for hook in conn.execute("SELECT id, events_json FROM webhooks WHERE user_id=? ORDER BY id", (user_id,)).fetchall():
         events = json.loads(hook["events_json"] or "[]")
         if "*" not in events and event not in events:
@@ -160,8 +178,15 @@ def emit(conn, user_id, event, data, *, now):
         if body is None:
             payload = webhooks.build_payload(event, data, now=datetime.fromtimestamp(now).astimezone())
             body = json.dumps(payload, ensure_ascii=False)
-        conn.execute("INSERT INTO deliveries(user_id, webhook_id, event, body, attempts, next_at, status) "
-                     "VALUES (?,?,?,?,0,?,'pending')", (user_id, hook["id"], event, body, now))
+        conn.execute("INSERT INTO deliveries(user_id, webhook_id, event, body, attempts, next_at, status, meeting_id, "
+                     "created_at) VALUES (?,?,?,?,0,?,'pending',?,?)",
+                     (user_id, hook["id"], event, body, now, meeting_id, now))
+
+
+def prune_deliveries(conn, *, now):
+    """Apaga entregas 'done'/'failed' criadas há mais de 7 dias; devolve quantas."""
+    return conn.execute("DELETE FROM deliveries WHERE status IN ('done', 'failed') AND created_at < ?",
+                        (now - DELIVERY_TTL,)).rowcount
 
 
 def _safe_url(url):

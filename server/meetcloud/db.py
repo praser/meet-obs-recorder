@@ -122,6 +122,11 @@ MIGRATIONS = [
     ALTER TABLE users ADD COLUMN stt_key_enc TEXT;
     ALTER TABLE users ADD COLUMN stt_headers_enc TEXT
     """,
+    """
+    ALTER TABLE deliveries ADD COLUMN meeting_id TEXT;
+    ALTER TABLE deliveries ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX deliveries_meeting_idx ON deliveries(user_id, meeting_id)
+    """,
 ]
 
 

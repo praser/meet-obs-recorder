@@ -435,3 +435,122 @@ def test_slow_trickle_under_idle_timeout_succeeds(settings, conn, alice, fake_s3
         app, f"/api/uploads/{uid}/parts/1", [bytes([i]) for i in range(8)], length=8, gap=0.12), 20))
     assert status == 200
     assert json.loads(conn.execute("SELECT parts_json FROM uploads").fetchone()[0]).keys() == {"1"}
+
+
+# ---- revisão final: um envio novo não pode disputar a mesma reunião ----
+
+def complete(client, uid, chunks=(b"aaaaaaaa", b"bbbbbbbb", b"cccc")):
+    for n, chunk in enumerate(chunks, 1):
+        assert put(client, uid, n, chunk).status_code == 200
+    assert client.post(f"/api/uploads/{uid}/complete", headers=auth()).status_code == 200
+
+
+@pytest.mark.parametrize("over", [{"filename": "outro.mov"}, {"size": 30}])
+@pytest.mark.parametrize("meeting_status", ["queued", "processing", "done", "failed"])
+def test_new_upload_conflicting_with_complete_one_is_409(client, conn, alice, fake_s3, over, meeting_status):
+    uid = start(client)["upload_id"]
+    complete(client, uid)
+    conn.execute("UPDATE meetings SET status=?", (meeting_status,))
+    conn.execute("UPDATE jobs SET status='done'")
+    r = client.post("/api/uploads", json=body(**over), headers=auth())
+    assert r.status_code == 409
+    assert "reunião" in r.json()["error"] and "outro arquivo" in r.json()["error"]
+    assert conn.execute("SELECT status FROM meetings").fetchone()[0] == meeting_status
+    assert conn.execute("SELECT count(*) FROM uploads").fetchone()[0] == 1
+    assert not fake_s3.multiparts
+
+
+@pytest.mark.parametrize("job_status", ["queued", "processing"])
+def test_new_upload_while_job_pending_is_409(client, conn, alice, fake_s3, job_status):
+    conn.execute("INSERT INTO meetings(id, user_id, status, created_at) VALUES ('abc_2026', ?, ?, 0)",
+                 (alice, job_status))
+    conn.execute("INSERT INTO jobs(user_id, meeting_id, status, updated_at) VALUES (?, 'abc_2026', ?, 0)",
+                 (alice, job_status))
+    r = client.post("/api/uploads", json=body(), headers=auth())
+    assert r.status_code == 409
+    assert conn.execute("SELECT status FROM meetings").fetchone()[0] == job_status
+    assert conn.execute("SELECT count(*) FROM uploads").fetchone()[0] == 0
+    assert not fake_s3.multiparts
+
+
+def test_idempotent_paths_unchanged_by_conflict_rule(client, conn, alice, fake_s3):
+    first = start(client)
+    put(client, first["upload_id"], 1, b"aaaaaaaa")
+    resumed = start(client)                                    # aberto, mesma chave e tamanho: retoma
+    assert resumed == {**first, "parts": [1]}
+    for n, chunk in ((2, b"bbbbbbbb"), (3, b"cccc")):
+        put(client, first["upload_id"], n, chunk)
+    assert client.post(f"/api/uploads/{first['upload_id']}/complete", headers=auth()).status_code == 200
+    assert conn.execute("SELECT status FROM jobs").fetchone()[0] == "queued"
+    again = start(client)                                      # completo, job na fila: ainda 'complete'
+    assert again["status"] == "complete" and again["upload_id"] == first["upload_id"]
+    assert conn.execute("SELECT count(*) FROM uploads").fetchone()[0] == 1
+    assert conn.execute("SELECT status FROM meetings").fetchone()[0] == "queued"
+
+
+def test_upsert_never_moves_finished_meeting_back_to_uploading(client, conn, alice):
+    conn.execute("INSERT INTO meetings(id, user_id, status, created_at) VALUES ('abc_2026', ?, 'done', 0)", (alice,))
+    start(client)
+    assert conn.execute("SELECT status FROM meetings").fetchone()[0] == "done"
+    conn.execute("UPDATE meetings SET status='failed'")
+    start(client, filename="novo.mov")
+    assert conn.execute("SELECT status FROM meetings").fetchone()[0] == "uploading"
+
+
+def test_conflict_is_rechecked_inside_transaction(client, conn, alice, fake_s3, settings):
+    uid = start(client)["upload_id"]
+    complete(client, uid)
+    conn.execute("UPDATE jobs SET status='done'")
+    conn.execute("UPDATE uploads SET status='aborted'")  # parece livre na primeira checagem
+    real = fake_s3.create_multipart
+
+    def racing_create(*args, **kwargs):
+        other = db.connect(settings.DB_PATH)
+        other.execute("UPDATE uploads SET status='complete'")
+        other.close()
+        return real(*args, **kwargs)
+    fake_s3.create_multipart = racing_create
+    r = client.post("/api/uploads", json=body(filename="outro.mov"), headers=auth())
+    assert r.status_code == 409
+    assert conn.execute("SELECT count(*) FROM uploads").fetchone()[0] == 1
+    assert not fake_s3.multiparts  # o multipart criado foi abortado
+
+
+# ---- revisão final: Content-Length e part_size do envio ----
+
+async def asgi_put_raw(app, path, length_header, body_bytes, key="key-a"):
+    headers = [(b"authorization", f"Bearer {key}".encode()), (b"content-length", length_header)]
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "PUT", "path": path,
+             "raw_path": path.encode(), "query_string": b"", "headers": headers, "client": ("1.1.1.1", 1),
+             "server": ("testserver", 80), "scheme": "http", "root_path": ""}
+    messages = [{"type": "http.request", "body": body_bytes, "more_body": False}]
+
+    async def receive():
+        return messages.pop(0) if messages else {"type": "http.disconnect"}
+
+    out = {}
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            out["status"] = message["status"]
+
+    await app(scope, receive, send)
+    return out["status"]
+
+
+def test_non_ascii_digit_content_length_is_400(settings, conn, alice, fake_s3, clock):
+    app = make_app(settings, fake_s3, clock)
+    uid = start(TestClient(app))["upload_id"]
+    assert "²".isdigit()  # '²' (latin-1 0xB2): isdigit() mas int() falha
+    status = asyncio.run(asgi_put_raw(app, f"/api/uploads/{uid}/parts/1", b"\xb2", b"x"))
+    assert status == 400
+
+
+def test_put_part_uses_the_uploads_own_part_size(client, conn, alice, fake_s3):
+    uid = start(client)["upload_id"]           # size 20
+    conn.execute("UPDATE uploads SET part_size=5 WHERE id=?", (uid,))  # aberto com outro PART_SIZE
+    for n, chunk in enumerate((b"aaaaa", b"bbbbb", b"ccccc", b"ddddd"), 1):
+        assert put(client, uid, n, chunk).status_code == 200, n
+    assert put(client, uid, 5, b"eeeee").status_code == 400  # fora do intervalo do envio
+    assert client.post(f"/api/uploads/{uid}/complete", headers=auth()).status_code == 200
+    assert next(iter(fake_s3.objects.values())) == b"aaaaabbbbbcccccddddd"

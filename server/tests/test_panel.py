@@ -639,3 +639,70 @@ def test_put_part_flag_set_during_upload_records_nothing(client, conn, outbox_ma
     resp = TestClient(client.app).put(f"/api/uploads/{uid}/parts/1", headers=api_key(conn, a), content=b"0123456789")
     assert resp.status_code == 409
     assert conn.execute("SELECT parts_json FROM uploads").fetchone()[0] == "{}"
+
+
+# ---------- revisão final: entregas somem com a reunião ----------
+
+def _emit_for(conn, uid, mid, status="pending"):
+    from meetcloud import hooks
+    before = conn.execute("SELECT coalesce(max(id), 0) FROM deliveries").fetchone()[0]
+    hooks.emit(conn, uid, "upload.finished", {"meeting": {"id": mid, "room": "sala", "url": "https://meet.google.com/x"},
+                                              "files": {"video": {"path": "/Users/me/segredo.mov"}}}, now=1)
+    conn.execute("UPDATE deliveries SET status=? WHERE id>?", (status, before))
+
+
+def test_emit_records_meeting_id(conn):
+    uid = add_user(conn, "a@example.com")
+    conn.execute("INSERT INTO webhooks(user_id, url) VALUES (?, 'https://h.example/x')", (uid,))
+    _emit_for(conn, uid, "m1")
+    from meetcloud import hooks
+    hooks.emit(conn, uid, "meeting.started", {"foo": 1}, now=1)
+    hooks.emit(conn, uid, "meeting.started", {"meeting": "não é objeto"}, now=1)
+    hooks.emit(conn, uid, "meeting.started", {"meeting": {"id": 3}}, now=1)
+    rows = [tuple(r) for r in conn.execute("SELECT meeting_id, created_at FROM deliveries ORDER BY id")]
+    assert rows == [("m1", 1), (None, 1), (None, 1), (None, 1)]
+
+
+def test_delete_meeting_removes_its_deliveries(client, conn, outbox_mail, fake_s3):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    b = add_user(conn, "b@example.com")
+    for uid in (a, b):
+        conn.execute("INSERT INTO webhooks(user_id, url) VALUES (?, 'https://h.example/x')", (uid,))
+    add_meeting(conn, a, "m1", fake_s3=fake_s3)
+    add_meeting(conn, a, "m2", fake_s3=fake_s3)
+    for status in ("pending", "done", "failed"):
+        _emit_for(conn, a, "m1", status)
+    _emit_for(conn, a, "m2")
+    _emit_for(conn, b, "m1")
+    assert post(ca, "/reunioes/m1/apagar", page="/reunioes/m1").status_code == 303
+    left = [tuple(r) for r in conn.execute("SELECT user_id, meeting_id FROM deliveries ORDER BY id")]
+    assert left == [(a, "m2"), (b, "m1")]
+
+
+def test_delete_meeting_failure_keeps_deliveries(client, conn, outbox_mail, fake_s3):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    conn.execute("INSERT INTO webhooks(user_id, url) VALUES (?, 'https://h.example/x')", (a,))
+    add_meeting(conn, a, "m1", fake_s3=fake_s3)
+    _emit_for(conn, a, "m1")
+
+    def boom(*args, **kwargs):
+        raise fake_s3.S3Error("HTTP 500")
+    fake_s3.delete_object = boom
+    assert post(ca, "/reunioes/m1/apagar", page="/reunioes/m1").status_code == 502
+    assert conn.execute("SELECT count(*) FROM deliveries").fetchone()[0] == 1
+
+
+def test_owner_delete_user_data_removes_all_their_deliveries(client, conn, outbox_mail, fake_s3):
+    o, co = as_user(client, conn, outbox_mail, "dono@example.com", owner=True)
+    b = add_user(conn, "b@example.com")
+    for uid in (o, b):
+        conn.execute("INSERT INTO webhooks(user_id, url) VALUES (?, 'https://h.example/x')", (uid,))
+    add_meeting(conn, b, "m1", fake_s3=fake_s3)
+    _emit_for(conn, b, "m1", "done")
+    _emit_for(conn, b, "sem-reuniao")
+    from meetcloud import hooks
+    hooks.emit(conn, b, "meeting.started", {}, now=1)
+    _emit_for(conn, o, "own")
+    assert post(co, f"/dono/usuarios/{b}/apagar-dados", page="/dono").status_code == 303
+    assert conn.execute("SELECT count(*) FROM deliveries WHERE user_id=?", (b,)).fetchone()[0] == 0
+    assert conn.execute("SELECT count(*) FROM deliveries WHERE user_id=?", (o,)).fetchone()[0] == 1

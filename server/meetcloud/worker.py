@@ -8,6 +8,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import threading
@@ -103,6 +104,8 @@ def _account_stt(settings, user):
     prende o curl ao IP checado (`--resolve`); só https (http só no ajuste de teste); sem redirecionamentos."""
     url = user["stt_url"]
     allow = settings.ALLOW_PRIVATE_WEBHOOKS_FOR_TESTS
+    if not hooks.valid_model(user["stt_model"]):  # o painel já recusa; o banco pode ser de antes da regra
+        raise ValueError("modelo inválido")
     hooks.validate_account_url(url)
     ips = hooks.check_url(url, allow_private=allow)
     parts, port = hooks._parse(url)
@@ -112,7 +115,15 @@ def _account_stt(settings, user):
     return {"STT_URL": url, "STT_MODEL": user["stt_model"], "STT_API_KEY": key, "STT_STREAM": "true",
             "STT_LANGUAGE": "", "STT_HEADERS": headers, "STT_RESOLVE": f"{parts.hostname}:{port}:{ip}",
             "STT_PROTO": "=http,https" if allow else "=https",
-            "STT_NOPROXY": True, "STT_MAX_TIME": str(ACCOUNT_STT_MAX_TIME)}
+            "STT_NOPROXY": True, "STT_MAX_TIME": str(ACCOUNT_STT_MAX_TIME), "STT_MINIMAL_ENV": True}
+
+
+_SHORT_LANGUAGE = re.compile(r"[a-z-]{1,10}")
+
+
+def _short_language(code):
+    """Só guarda/repassa um código curto: o STT próprio da conta pode devolver qualquer texto como idioma."""
+    return code if isinstance(code, str) and _SHORT_LANGUAGE.fullmatch(code) else None
 
 
 def process(conn, settings, job, *, s3, steps, links, now, make_steps=None):
@@ -164,7 +175,7 @@ def process(conn, settings, job, *, s3, steps, links, now, make_steps=None):
             fixed = pipeline.api_language(pipeline.language_code(user["language"]))
             if user["language"] and fixed is None:
                 log.warning("idioma fixo não suportado; usando detecção")
-            language = fixed or pipeline.language_code(stt_steps.detect_language(audio))
+            language = fixed or _short_language(pipeline.language_code(stt_steps.detect_language(audio)))
             transcription["language"] = language
             stt_steps.transcribe(audio, part, fixed or pipeline.api_language(language))
             os.replace(part, transcript)
@@ -223,7 +234,7 @@ class State:
 
 
 def tick(conn, settings, state, *, s3, steps, links, now, cleanup=None):
-    """Uma iteração: limpeza se passou 1 h, depois no máximo um job. Devolve se processou algum."""
+    """Uma iteração: limpezas (envios parados, entregas antigas) se passou 1 h, depois no máximo um job."""
     cleanup = cleanup or api.cleanup_stale_uploads
     t = _at(now)
     if state.last_cleanup is None or t - state.last_cleanup >= CLEANUP_EVERY:
@@ -232,6 +243,10 @@ def tick(conn, settings, state, *, s3, steps, links, now, cleanup=None):
             cleanup(conn, s3, now=t, storage=settings.storage)
         except Exception as error:
             log.warning("limpeza de envios falhou (%s)", type(error).__name__)
+        try:
+            hooks.prune_deliveries(conn, now=t)
+        except Exception as error:
+            log.warning("limpeza de entregas falhou (%s)", type(error).__name__)
     return run_once(conn, settings, s3=s3, steps=steps, links=links, now=now)
 
 

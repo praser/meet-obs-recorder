@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field, fields
 
 import pipeline  # host/pipeline.py (no sys.path via meetcloud/__init__.py)
+from cryptography.fernet import Fernet
 
 REQUIRED = (
     "BASE_URL", "DB_PATH", "DATA_KEY", "LINK_KEY", "RESEND_API_KEY",
@@ -9,6 +10,17 @@ REQUIRED = (
 )
 _BOOLS = ("SECURE_COOKIES", "MAIL_DRY_RUN", "ALLOW_PRIVATE_WEBHOOKS_FOR_TESTS")
 _TRUE = {"1", "true", "yes", "on"}
+MIN_LINK_KEY = 32
+
+
+def _check_keys(values):
+    """DATA_KEY must be a Fernet key and LINK_KEY long enough; errors name the variable, never the value."""
+    try:
+        Fernet(values["DATA_KEY"])
+    except Exception:
+        raise SystemExit("DATA_KEY inválida: use uma chave Fernet (32 bytes em base64 url-safe)") from None
+    if len(values["LINK_KEY"]) < MIN_LINK_KEY:
+        raise SystemExit(f"LINK_KEY curta demais: use ao menos {MIN_LINK_KEY} caracteres") from None
 
 
 @dataclass(frozen=True)
@@ -41,6 +53,7 @@ class Settings:
             if not (env.get(name) or "").strip():
                 raise SystemExit(f"variável de ambiente obrigatória ausente: {name}")
             values[name] = env[name].strip()
+        _check_keys(values)
         for field in fields(cls):
             if field.name in values or field.name not in env or field.name in _BOOLS or field.name == "STT_HEADERS":
                 continue

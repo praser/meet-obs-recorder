@@ -25,6 +25,7 @@ for a in "$@"; do
   if [ "$prev" = "-H" ]; then
     case "$a" in @*) echo "header: $(cat "${a#@}")" >> "$CALLS" ;; *) echo "header: $a" >> "$CALLS" ;; esac
   fi
+  [ "$prev" = "-K" ] && echo "config: $(cat "$a")" >> "$CALLS"
   [ "$a" = "stream=true" ] && stream=1
   [ "$a" = "response_format=verbose_json" ] && verbose=1
   prev=$a
@@ -63,7 +64,8 @@ grep -q -- "model=Systran/faster-whisper-large-v3" $LOG && grep -q -- "stream=tr
 grep -q -- "response_format=verbose_json" $LOG || fail "language detection sample missing"
 grep -q -- "-t 30" $LOG || fail "sample must be 30 s"
 grep "^curl" $LOG | grep -v verbose_json | grep -q -- "language=pt" || fail "detected language not used"
-grep -q -- "https://stt.praser.nl/v1/audio/transcriptions" $LOG || fail "default URL"
+grep -q -- '^config: url = "https://stt.praser.nl/v1/audio/transcriptions"' $LOG || fail "default URL"
+grep "^curl" $LOG | grep -q "https://" && fail "URL visible in curl argv"
 grep -q "^header:" $LOG && fail "no auth header without key"
 grep -q "Transcrição pronta" $LOG || fail "success notification"
 

@@ -38,7 +38,8 @@ def test_migration_adds_stt_columns(conn):
 
 
 def test_settings_stt_headers(settings):
-    env = {"BASE_URL": settings.BASE_URL, "DB_PATH": "x", "DATA_KEY": "k", "LINK_KEY": "l", "RESEND_API_KEY": "r",
+    env = {"BASE_URL": settings.BASE_URL, "DB_PATH": "x", "DATA_KEY": settings.DATA_KEY, "LINK_KEY": settings.LINK_KEY,
+           "RESEND_API_KEY": "r",
            "S3_ENDPOINT": "e", "S3_BUCKET": "b", "S3_ACCESS_KEY_ID": "a", "S3_SECRET_ACCESS_KEY": "s",
            "STT_URL": "u", "STT_MODEL": "m", "STT_API_KEY": "k", "TMP_DIR": "t"}
     assert config.Settings.from_env(env).STT_HEADERS == {}
@@ -193,6 +194,7 @@ def test_service_default_stt_passes_headers(settings):
     stt = worker._stt(s)
     assert stt["STT_HEADERS"] == {"CF-Access-Client-Id": "idv"}
     assert stt["STT_URL"] == settings.STT_URL and "STT_RESOLVE" not in stt and "STT_PROTO" not in stt
+    assert not stt.get("STT_MINIMAL_ENV")
 
 
 def test_worker_service_stt_when_account_empty(settings, conn, fake_s3, user):
@@ -221,6 +223,7 @@ def test_worker_uses_account_stt_with_resolve_and_proto(settings, conn, fake_s3,
     assert stt["STT_HEADERS"] == {"CF-Access-Client-Id": "idv"}
     assert stt["STT_RESOLVE"] == "stt.cliente.example:8443:93.184.216.34"
     assert stt["STT_PROTO"] == "=https" and stt["STT_NOPROXY"] is True and int(stt["STT_MAX_TIME"]) > 0
+    assert stt["STT_MINIMAL_ENV"] is True
     assert ("transcribe", "pt") in own.calls and not [c for c in service.calls if c[0] == "transcribe"]
     assert [c[0] for c in service.calls] == ["extract"]  # extraction stays on the service steps
     evs = events(conn)
@@ -334,3 +337,83 @@ def test_worker_refuses_glob_and_userinfo_urls_before_resolving(settings, conn, 
     assert called == [] and own.calls == []
     assert events(conn)[-1][0] == "transcription.failed"
     assert job_row(conn, job_id)["attempts"] == 1
+
+
+# ---------- revisão final: modelo, ambiente do curl e idioma detectado ----------
+
+@pytest.mark.parametrize("model", ["@/etc/passwd", "<x", "-x", "@/proc/self/environ", " ", "a b", "x" * 201,
+                                   "modelo\nnovo", "a;b"])
+def test_panel_rejects_unsafe_model(client, conn, outbox_mail, model):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    resp = save(ca, model=model)
+    assert resp.status_code == 400
+    assert row(conn, a)["stt_url"] is None
+
+
+@pytest.mark.parametrize("model", ["whisper-1", "Systran/faster-whisper-large-v3", "org/model:v1.5+x", "a" * 200])
+def test_panel_accepts_normal_models(client, conn, outbox_mail, model):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    assert save(ca, model=model).status_code == 303
+    assert row(conn, a)["stt_model"] == model
+
+
+@pytest.mark.parametrize("model", ["@/proc/self/environ", "<x", "-x", None])
+def test_worker_refuses_malicious_stored_model_without_curl(settings, conn, fake_s3, user, monkeypatch, model):
+    called = []
+    monkeypatch.setattr(worker.hooks, "check_url", lambda u, **kw: called.append(u) or ["93.184.216.34"])
+    monkeypatch.setattr(pipeline.subprocess, "Popen", lambda *a, **k: called.append("curl"))
+    own_stt(conn, settings, model=model)
+    job_id = setup(conn, fake_s3)
+    own = FakeSteps()
+    _, made = run_with(conn, settings, fake_s3, job_id, factory=lambda s: own)
+    assert made == [] and own.calls == [] and called == []
+    evs = events(conn)
+    assert evs[-1][0] == "transcription.failed" and evs[-1][1]["error"] == {"message": "falha na transcrição"}
+    assert job_row(conn, job_id)["attempts"] == 1
+
+
+def test_account_stt_popen_gets_scrubbed_env_and_no_url_in_argv(settings, conn, fake_s3, user, monkeypatch):
+    """Ponta a ponta com o Steps real (worker._own_steps): só o PATH chega ao curl do STT próprio."""
+    import io
+    monkeypatch.setenv("S3_SECRET_ACCESS_KEY", "segredo-do-servico")
+    monkeypatch.setattr(worker.hooks, "check_url", lambda url, **kw: ["93.184.216.34"])
+    conn.execute("UPDATE users SET language='pt'")  # sem detecção: só a chamada em streaming
+    own_stt(conn, settings, url="https://stt.cliente.example/v1/x?t=segredo-na-url")
+    job_id = setup(conn, fake_s3)
+    seen = []
+
+    class FakePopen:
+        def __init__(self, argv, **kw):
+            config = argv[argv.index("-K") + 1]
+            seen.append({"argv": argv, "env": kw.get("env"), "config": open(config).read()})
+            self.stdout = io.StringIO('data: {"type":"transcript.text.done","text":"oi"}\n\n')
+            self.stderr = io.StringIO("")
+
+        def wait(self):
+            return 0
+
+        def kill(self):
+            pass
+    monkeypatch.setattr(pipeline.subprocess, "Popen", FakePopen)
+    service = FakeSteps()
+    worker.process(conn, settings, job_row(conn, job_id), s3=fake_s3, steps=service, links=FakeLinks(), now=NOW)
+    assert [e for e, _ in events(conn)][-1] == "processing.finished"
+    assert len(seen) == 1
+    assert seen[0]["env"] == {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    assert "segredo-na-url" not in " ".join(seen[0]["argv"]) and "segredo-na-url" in seen[0]["config"]
+    assert "--form-string" in seen[0]["argv"] and "model=whisper-1" in seen[0]["argv"]
+
+
+@pytest.mark.parametrize("detected, stored, reported", [
+    ("x" * 500, "", None), ("Português<script>", "", None), ("PT_BR", "", None),
+    ("portuguese", "pt", "pt"), ("pt-br", "pt-br", "pt-br"), ("slovak", "slovak", "slovak"),
+])
+def test_detected_language_from_account_stt_is_capped(settings, conn, fake_s3, user, monkeypatch, detected,
+                                                      stored, reported):
+    monkeypatch.setattr(worker.hooks, "check_url", lambda url, **kw: ["93.184.216.34"])
+    own_stt(conn, settings)
+    job_id = setup(conn, fake_s3)
+    own = FakeSteps(detected=detected)
+    run_with(conn, settings, fake_s3, job_id, factory=lambda s: own)
+    assert conn.execute("SELECT language FROM meetings").fetchone()[0] == stored
+    assert events(conn)[-1][1]["transcription"]["language"] == reported

@@ -327,3 +327,30 @@ def test_loop_processes_then_sleeps(settings, conn, fake_s3, user):
                 links=FakeLinks(), start_hooks=False)
     assert job_row(conn, job_id)["status"] == "done"
     assert slept == [worker.POLL_SECONDS]
+
+
+def test_tick_prunes_finished_deliveries_older_than_7_days(settings, conn, fake_s3, user):
+    add_hook(conn)
+    day = 86400
+    rows = [("done", NOW - 7 * day - 1), ("failed", NOW - 8 * day), ("done", NOW - 7 * day + 60),
+            ("pending", NOW - 30 * day), ("failed", NOW - day)]
+    for status, created in rows:
+        conn.execute("INSERT INTO deliveries(user_id, webhook_id, event, body, status, created_at) "
+                     "VALUES (1, 1, 'e', '{}', ?, ?)", (status, created))
+    state = worker.State()
+    kwargs = dict(s3=fake_s3, steps=FakeSteps(), links=FakeLinks(), cleanup=lambda *a, **k: None)
+    worker.tick(conn, settings, state, now=NOW, **kwargs)
+    left = sorted(tuple(r) for r in conn.execute("SELECT status, created_at FROM deliveries"))
+    assert left == sorted([("done", NOW - 7 * day + 60), ("pending", NOW - 30 * day), ("failed", NOW - day)])
+
+
+def test_tick_prune_failure_does_not_stop_jobs(settings, conn, fake_s3, user, monkeypatch, caplog):
+    job_id = setup(conn, fake_s3)
+
+    def boom(*a, **k):
+        raise RuntimeError("x")
+    monkeypatch.setattr(worker.hooks, "prune_deliveries", boom)
+    assert worker.tick(conn, settings, worker.State(), now=NOW, s3=fake_s3, steps=FakeSteps(), links=FakeLinks(),
+                       cleanup=lambda *a, **k: None)
+    assert job_row(conn, job_id)["status"] == "done"
+    assert "limpeza de entregas falhou" in caplog.text

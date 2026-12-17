@@ -12,7 +12,7 @@ def settings(tmp_path):
         BASE_URL="http://testserver",
         DB_PATH=str(tmp_path / "meet.db"),
         DATA_KEY=Fernet.generate_key().decode(),
-        LINK_KEY="test-link-key",
+        LINK_KEY="test-link-key-0123456789abcdef0123456789",
         RESEND_API_KEY="re_test",
         MAIL_FROM="Meet <meet@rocketcode.sh>",
         S3_ENDPOINT="http://s3.test",
