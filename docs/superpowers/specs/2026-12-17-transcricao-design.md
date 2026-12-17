@@ -25,3 +25,14 @@ Ao fim de cada gravação automática do Meet, gerar ao lado do vídeo, com o me
   "Transcrição pronta: <nome>". Notificações via `osascript display notification`.
 - Ajudante: comando `post-process {path}` inicia `transcribe.sh path` com `start_new_session=True`, saídas em /dev/null, e responde na hora.
 - Extensão: após `rename`, `host.postProcess(novoCaminho)`; erro aqui gera aviso "Falha ao iniciar a transcrição: …" e não impede fechar o OBS.
+
+## Serviço configurável (adendo)
+- Qualquer API no formato OpenAI (`POST .../v1/audio/transcriptions`, multipart `file`, `model`): Speaches, OpenAI, Groq, LocalAI.
+  Serviços com API própria (Deepgram etc.) ficam fora.
+- Arquivo `~/.config/meet-obs-recorder/stt.env` (permissão 600, fora do repositório; `STT_CONFIG` aponta outro).
+  Linhas `CHAVE=valor`, só chaves `STT_*`, comentários `#`; o arquivo é lido, não executado.
+  `STT_URL`, `STT_MODEL`, `STT_API_KEY` (vazio = sem autenticação), `STT_STREAM` (`true`/`false`), `STT_LANGUAGE` (vazio = detectar).
+- Prioridade: variável de ambiente > arquivo > padrão (Speaches atual, stream ligado).
+- Chave enviada como `Authorization: Bearer` via `-H @arquivo` (não aparece na lista de processos).
+- `STT_STREAM=false`: `-F response_format=text`, resposta gravada direto no `.txt`.
+- `install.sh` cria o arquivo com os valores atuais se não existir; nunca sobrescreve.
