@@ -13,7 +13,7 @@ export async function authString(password, salt, challenge) {
   return sha256Base64((await sha256Base64(password + salt)) + challenge);
 }
 
-export function createObsClient({ WebSocketImpl = globalThis.WebSocket } = {}) {
+export function createObsClient({ WebSocketImpl = globalThis.WebSocket, requestTimeoutMs = 10_000 } = {}) {
   let ws = null;
   let isConnected = false;
   let nextId = 1;
@@ -86,8 +86,18 @@ export function createObsClient({ WebSocketImpl = globalThis.WebSocket } = {}) {
     call(requestType, requestData) {
       if (!isConnected || !ws) return Promise.reject(new Error('Não conectado ao OBS'));
       const requestId = String(nextId++);
+      const socket = ws;
       return new Promise((resolve, reject) => {
-        pending.set(requestId, { resolve, reject });
+        const timer = setTimeout(() => {
+          pending.delete(requestId);
+          reject(new Error(`OBS não respondeu a ${requestType}`));
+          socket.close();
+        }, requestTimeoutMs);
+        const done = (fn) => (value) => {
+          clearTimeout(timer);
+          fn(value);
+        };
+        pending.set(requestId, { resolve: done(resolve), reject: done(reject) });
         ws.send(JSON.stringify({ op: OP.REQUEST, d: { requestType, requestId, requestData } }));
       });
     },

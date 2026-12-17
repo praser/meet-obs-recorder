@@ -6,7 +6,7 @@ import { createRecorder } from './recorder.js';
 const SNAPSHOT_KEY = 'recorder';
 
 const notify = (message) =>
-  chrome.notifications.create({ type: 'basic', iconUrl: 'icons/icon128.png', title: 'Gravação do Meet', message });
+  chrome.notifications.create({ type: 'basic', iconUrl: chrome.runtime.getURL('icons/icon128.png'), title: 'Gravação do Meet', message });
 
 // Restore state before handling any event: the worker may have been restarted mid-recording.
 const ready = chrome.storage.session.get(SNAPSHOT_KEY).then((stored) =>
@@ -25,7 +25,7 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
   ready.then((rec) => {
     if (msg.type === 'in-call') rec.tabInCall(tabId, msg.room);
     else if (msg.type === 'left-call') rec.tabLeft(tabId);
-    else if (msg.type === 'ping') rec.tabPing(tabId);
+    else if (msg.type === 'ping') rec.tabPing(tabId, msg.room);
   });
 });
 

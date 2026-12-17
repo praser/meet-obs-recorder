@@ -89,3 +89,16 @@ test('connect rejects when socket closes before Identified', async () => {
   FakeWebSocket.last.close();
   await assert.rejects(p);
 });
+
+test('call rejects and closes the socket when OBS does not answer', async () => {
+  const client = createObsClient({ WebSocketImpl: FakeWebSocket, requestTimeoutMs: 20 });
+  const p = client.connect({ port: 4455, password: '' });
+  await tick();
+  const ws = FakeWebSocket.last;
+  ws.receive({ op: 0, d: { rpcVersion: 1 } });
+  await tick();
+  ws.receive({ op: 2, d: {} });
+  await p;
+  await assert.rejects(client.call('StopRecord'), /não respondeu/);
+  assert.equal(client.connected, false);
+});

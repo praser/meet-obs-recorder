@@ -62,7 +62,7 @@ class HostTest(unittest.TestCase):
     def test_quit_obs_command(self):
         run = fake_run()
         self.assertEqual(h.handle({"cmd": "quit-obs"}, config_path=self.config, run=run), {"ok": True})
-        self.assertEqual(run.calls, [["osascript", "-e", 'quit app "OBS"']])
+        self.assertEqual(run.calls, [["osascript", "-e", "with timeout of 10 seconds", "-e", 'quit app "OBS"', "-e", "end timeout"]])
 
     def test_rename(self):
         src = self.dir / "2026-12-17_14-03-22.mkv"

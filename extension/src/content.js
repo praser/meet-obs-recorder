@@ -29,8 +29,9 @@
       leaveTimer = null;
       if (!inCall) {
         inCall = true;
-        send({ type: 'in-call', room: MeetDetect.roomCodeFromUrl(location.href) ?? 'sem-codigo' });
-        pingTimer = setInterval(() => send({ type: 'ping' }), PING_MS);
+        const room = MeetDetect.roomCodeFromUrl(location.href) ?? 'sem-codigo';
+        send({ type: 'in-call', room });
+        pingTimer = setInterval(() => send({ type: 'ping', room }), PING_MS);
       }
     } else if (inCall && !leaveTimer) {
       leaveTimer = setTimeout(leave, LEAVE_GRACE_MS);

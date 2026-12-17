@@ -4,6 +4,7 @@ export const SCENE_NAME = 'Reunião';
 const CONNECT_RETRIES = 20;
 const RETRY_DELAY_MS = 1000;
 const PING_TIMEOUT_MS = 60_000;
+const FINALIZE_POLLS = 10;
 const MSG_CONNECT_FAIL = 'Não foi possível conectar ao OBS. A reunião não está sendo gravada.';
 const MSG_SCENE_MISSING = `Cena "${SCENE_NAME}" não encontrada no OBS; gravando a cena atual.`;
 
@@ -49,12 +50,17 @@ export function createRecorder({
       await obs.connect(config);
       return true;
     } catch {
-      if (!(await host.isObsRunning())) {
-        await host.launchObs();
-        launchedByUs = true;
-      }
+      const launchIfGone = async () => {
+        if (!(await host.isObsRunning())) {
+          await host.launchObs();
+          launchedByUs = true;
+        }
+      };
+      await launchIfGone();
       for (let i = 0; i < CONNECT_RETRIES; i++) {
         await sleep(RETRY_DELAY_MS);
+        // OBS may still have been exiting (fast rejoin after a quit) when we checked.
+        if (!launchedByUs) await launchIfGone();
         try {
           await obs.connect(config);
           return true;
@@ -108,6 +114,11 @@ export function createRecorder({
       if (mode === 'auto') {
         if (!obs.connected) await obs.connect(await host.getConfig());
         const { outputPath } = await obs.call('StopRecord');
+        // StopRecord returns before the file is finalized; wait for the output to go inactive.
+        for (let i = 0; i < FINALIZE_POLLS; i++) {
+          if (!(await obs.call('GetRecordStatus')).outputActive) break;
+          await sleep(RETRY_DELAY_MS);
+        }
         await host.rename(outputPath, formatRecordingName(new Date(startedAt), room));
         if (launchedByUs) {
           obs.disconnect();
@@ -143,9 +154,13 @@ export function createRecorder({
       persist();
       return kick();
     },
-    tabPing(tabId) {
+    tabPing(tabId, tabRoom) {
       const tab = tabs.get(tabId);
-      if (tab) tab.lastPing = now().getTime();
+      // Unknown tab: it was dropped by a false timeout (sleep, throttling) but is still in the call.
+      if (!tab) return tabRoom ? this.tabInCall(tabId, tabRoom) : chain;
+      tab.lastPing = now().getTime();
+      persist();
+      return chain;
     },
     tabLeft(tabId) {
       if (tabs.delete(tabId)) persist();

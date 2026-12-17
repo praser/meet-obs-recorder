@@ -58,7 +58,7 @@ def handle(msg, *, config_path=CONFIG_PATH, run=subprocess.run):
             run(["open", "-g", "-a", "OBS", "--args", "--minimize-to-tray", "--disable-shutdown-check"], check=True)
             return {"ok": True}
         if cmd == "quit-obs":
-            run(["osascript", "-e", 'quit app "OBS"'], check=True)
+            run(["osascript", "-e", "with timeout of 10 seconds", "-e", 'quit app "OBS"', "-e", "end timeout"], check=True)
             return {"ok": True}
         if cmd == "rename":
             return _rename(msg.get("path", ""), msg.get("base", ""))

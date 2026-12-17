@@ -5,7 +5,9 @@ import { createRecorder } from '../src/recorder.js';
 const OUTPUT = '/rec/2026-12-17_14-03-22.mkv';
 const CONNECT_FAIL = 'Não foi possível conectar ao OBS. A reunião não está sendo gravada.';
 
-function fakeObs({ connectFailures = 0, recordActive = false, scenes = ['Reunião'], stopError = null } = {}) {
+function fakeObs({ connectFailures = 0, recordActive = false, scenes = ['Reunião'], stopError = null, activeAfterStop = 0 } = {}) {
+  let stopped = false;
+  let pollsLeft = activeAfterStop;
   const obs = {
     calls: [], connectAttempts: 0, connected: false, disconnected: false,
     async connect() {
@@ -15,9 +17,12 @@ function fakeObs({ connectFailures = 0, recordActive = false, scenes = ['Reuniã
     },
     async call(type, data) {
       obs.calls.push(data ? [type, data] : [type]);
-      if (type === 'GetRecordStatus') return { outputActive: recordActive };
+      if (type === 'GetRecordStatus') {
+        if (stopped) return { outputActive: pollsLeft-- > 0 };
+        return { outputActive: recordActive };
+      }
       if (type === 'GetSceneList') return { scenes: scenes.map((sceneName) => ({ sceneName })) };
-      if (type === 'StopRecord') { obs.beforeStop?.(); if (stopError) throw new Error(stopError); return { outputPath: OUTPUT }; }
+      if (type === 'StopRecord') { obs.beforeStop?.(); if (stopError) throw new Error(stopError); stopped = true; return { outputPath: OUTPUT }; }
       return {};
     },
     disconnect() { obs.connected = false; obs.disconnected = true; },
@@ -27,10 +32,11 @@ function fakeObs({ connectFailures = 0, recordActive = false, scenes = ['Reuniã
 }
 
 function fakeHost({ running = true } = {}) {
+  const runningSeq = Array.isArray(running) ? [...running] : null;
   const host = {
     log: [],
     async getConfig() { host.log.push('getConfig'); return { port: 4455, password: 'x' }; },
-    async isObsRunning() { return running; },
+    async isObsRunning() { return runningSeq ? (runningSeq.length > 1 ? runningSeq.shift() : runningSeq[0]) : running; },
     async launchObs() { host.log.push('launch'); },
     async quitObs() { host.log.push('quit'); },
     async rename(path, base) { host.log.push(['rename', path, base]); return { path: `/rec/${base}.mkv` }; },
@@ -165,7 +171,7 @@ test('restores from snapshot and stops', async () => {
   await rec.tabLeft(1);
   assert.ok(host.log.includes('getConfig'));
   assert.equal(obs.connectAttempts, 1);
-  assert.deepEqual(types(obs), ['StopRecord']);
+  assert.deepEqual(types(obs), ['StopRecord', 'GetRecordStatus']);
   assert.deepEqual(host.log.find((l) => l[0] === 'rename')[2], '2026-12-17 14-03 Meet abc-defg-hij');
   assert.equal(host.log.at(-1), 'quit');
 });
@@ -178,4 +184,33 @@ test('persists snapshot on transitions', async () => {
   assert.equal(last.mode, 'auto');
   assert.equal(last.room, 'abc-defg-hij');
   assert.ok(last.tabs[1]);
+});
+
+test('waits for OBS to finish writing before rename and quit', async () => {
+  const { rec, obs, host } = setup({ obs: fakeObs({ connectFailures: 1, activeAfterStop: 3 }), host: fakeHost({ running: false }) });
+  await rec.tabInCall(1, 'abc-defg-hij');
+  await rec.tabLeft(1);
+  const t = types(obs);
+  const stopAt = t.indexOf('StopRecord');
+  assert.equal(t.slice(stopAt).filter((x) => x === 'GetRecordStatus').length, 4);
+  assert.ok(host.log.some((l) => l[0] === 'rename'));
+  assert.equal(host.log.at(-1), 'quit');
+});
+
+test('ping from an unknown tab re-adds it and restarts recording', async () => {
+  const { rec, obs, clock } = setup();
+  await rec.tabInCall(1, 'abc-defg-hij');
+  clock.t += 120_000;
+  await rec.checkTimeouts();
+  assert.equal(rec.state, 'idle');
+  await rec.tabPing(1, 'abc-defg-hij');
+  assert.equal(rec.state, 'recording');
+  assert.equal(types(obs).filter((x) => x === 'StartRecord').length, 2);
+});
+
+test('relaunches OBS if it exits during the connect retries', async () => {
+  const { rec, host } = setup({ obs: fakeObs({ connectFailures: 3 }), host: fakeHost({ running: [true, true, false] }) });
+  await rec.tabInCall(1, 'abc-defg-hij');
+  assert.equal(rec.state, 'recording');
+  assert.ok(host.log.includes('launch'));
 });
