@@ -184,8 +184,9 @@ e dispara os webhooks. O acesso é só por convite.
 
 **O que muda enquanto o `cloud.env` existir**
 
-- O `webhooks.json` e o `stt.env` locais são **ignorados** (o log avisa). Webhooks, idioma e armazenamento
-  passam a ser configurados no painel do serviço; a transcrição usa o serviço de STT do servidor, a menos
+- O `webhooks.json` e o `stt.env` locais são **ignorados** (o log avisa). Webhooks e idioma passam a ser
+  configurados no painel do serviço; os arquivos ficam no armazenamento do próprio serviço (o operador o
+  configura no servidor, veja [docs/seaweedfs.md](docs/seaweedfs.md)); a transcrição usa o serviço de STT do servidor, a menos
   que você configure o seu (abaixo).
 - **STT próprio.** Em `/conta`, na seção "Transcrição", escolha entre o STT do serviço e o seu: URL
   (`https`; endereços de rede interna são recusados), modelo, chave (só de escrita: em branco mantém a
