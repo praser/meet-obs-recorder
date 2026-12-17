@@ -113,6 +113,9 @@ MIGRATIONS = [
     """
     ALTER TABLE jobs ADD COLUMN next_at INTEGER NOT NULL DEFAULT 0
     """,
+    """
+    ALTER TABLE meetings ADD COLUMN deleting INTEGER NOT NULL DEFAULT 0
+    """,
 ]
 
 

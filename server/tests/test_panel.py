@@ -422,3 +422,133 @@ def test_panel_escapes_user_content(client, conn, outbox_mail, settings):
     assert "&lt;script&gt;alert(1)" in pages[0].text
     assert "&lt;script&gt;alert(2)" in pages[1].text
     assert "&lt;script&gt;alert(4)" in pages[2].text and "&lt;script&gt;alert(4)" in pages[3].text
+
+
+# ---------- janela de apagar (deleting=1) ----------
+
+class PausedDelete:
+    """Apaga uma reunião numa thread, pausada dentro de delete_object do S3 falso."""
+
+    def __init__(self, client, c, fake_s3, mid="m1"):
+        import threading
+        self.threading = threading
+        self.inside, self.release = threading.Event(), threading.Event()
+        original = fake_s3.delete_object
+
+        def slow(*args, **kwargs):
+            self.inside.set()
+            assert self.release.wait(10)
+            return original(*args, **kwargs)
+        fake_s3.delete_object = slow
+        self.csrf = page_csrf(c, f"/reunioes/{mid}")
+        self.result = {}
+        self.thread = threading.Thread(target=lambda: self.result.update(
+            resp=c.post(f"/reunioes/{mid}/apagar", data={"csrf": self.csrf}, follow_redirects=False)))
+
+    def __enter__(self):
+        self.thread.start()
+        assert self.inside.wait(10)
+        return self
+
+    def __exit__(self, *exc):
+        self.release.set()
+        self.thread.join(10)
+
+
+def api_key(conn, uid):
+    key = "mk_testkey" + str(uid)
+    conn.execute("INSERT INTO api_keys(user_id, key_hash, label, created_at) VALUES (?,?,?,0)",
+                 (uid, crypto.hash_token(key), ""))
+    return {"Authorization": f"Bearer {key}"}
+
+
+def test_start_upload_refused_while_meeting_is_being_deleted(client, conn, outbox_mail, fake_s3):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    add_meeting(conn, a, "m1", status="uploading", upload_status="open", fake_s3=fake_s3)
+    headers = api_key(conn, a)
+    before = dict(fake_s3.multiparts)
+    with PausedDelete(client, ca, fake_s3):
+        assert conn.execute("SELECT deleting FROM meetings").fetchone()[0] == 1
+        api = TestClient(client.app)
+        resp = api.post("/api/uploads", headers=headers, json={
+            "filename": "video.mov", "size": 11, "mac_path": "", "meeting": {"id": "m1"}})
+        assert resp.status_code == 409
+        assert fake_s3.multiparts == before
+    assert conn.execute("SELECT count(*) FROM meetings").fetchone()[0] == 0
+
+
+def test_complete_and_put_part_refused_while_meeting_is_being_deleted(client, conn, outbox_mail, fake_s3):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    add_meeting(conn, a, "m1", status="uploading", upload_status="open", fake_s3=fake_s3)
+    conn.execute("UPDATE uploads SET parts_json=?", ('{"1": "\\"etag-1-10\\""}',))
+    uid = conn.execute("SELECT id FROM uploads").fetchone()[0]
+    headers = api_key(conn, a)
+    with PausedDelete(client, ca, fake_s3):
+        api = TestClient(client.app)
+        assert api.post(f"/api/uploads/{uid}/complete", headers=headers).status_code == 409
+        assert api.put(f"/api/uploads/{uid}/parts/1", headers=headers, content=b"0123456789").status_code in (404, 409)
+        assert conn.execute("SELECT count(*) FROM jobs").fetchone()[0] == 0
+    assert conn.execute("SELECT count(*) FROM meetings").fetchone()[0] == 0
+
+
+def test_complete_recheck_inside_transaction(client, conn, outbox_mail, fake_s3, settings):
+    """Apagar começa depois da checagem inicial do complete: a transação final não cria job."""
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    add_meeting(conn, a, "m1", status="uploading", upload_status="open", fake_s3=fake_s3)
+    conn.execute("DELETE FROM jobs")
+    conn.execute("UPDATE uploads SET parts_json=?", ('{"1": "\\"etag-1-10\\""}',))
+    uid = conn.execute("SELECT id FROM uploads").fetchone()[0]
+    fake_s3.multiparts["up-open"] = {"key": f"u/{a}/m1/video.mov", "parts": {1: b"0123456789"}}
+    original = fake_s3.complete_multipart
+
+    def mark_deleting(*args, **kwargs):
+        original(*args, **kwargs)
+        other = db.connect(settings.DB_PATH)  # roda em outra thread: conexão própria
+        other.execute("UPDATE meetings SET deleting=1")
+        other.close()
+    fake_s3.complete_multipart = mark_deleting
+    resp = TestClient(client.app).post(f"/api/uploads/{uid}/complete", headers=api_key(conn, a))
+    assert resp.status_code == 409
+    assert conn.execute("SELECT count(*) FROM jobs").fetchone()[0] == 0
+    assert conn.execute("SELECT status FROM meetings").fetchone()[0] == "uploading"
+
+
+def test_worker_claim_skips_meeting_being_deleted(conn):
+    from meetcloud import worker
+    uid = add_user(conn, "a@example.com")
+    add_meeting(conn, uid, "m1", status="queued")
+    conn.execute("UPDATE meetings SET deleting=1")
+    assert worker.claim(conn, now=1_800_000_000) is None
+    assert conn.execute("SELECT status FROM jobs").fetchone()[0] == "queued"
+    conn.execute("UPDATE meetings SET deleting=0")
+    assert worker.claim(conn, now=1_800_000_000) is not None
+
+
+def test_concurrent_delete_gets_refusal_not_500(client, conn, outbox_mail, fake_s3):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    add_meeting(conn, a, "m1", fake_s3=fake_s3)
+    with PausedDelete(client, ca, fake_s3) as paused:
+        second = TestClient(client.app)
+        login(second, outbox_mail, "a@example.com")
+        resp = post(second, "/reunioes/m1/apagar", page="/")
+        assert resp.status_code == 409 and "sendo apagada" in resp.text
+    assert paused.result["resp"].status_code == 303
+    assert conn.execute("SELECT count(*) FROM meetings").fetchone()[0] == 0
+
+
+def test_storage_failure_restores_job_and_clears_deleting(client, conn, outbox_mail, fake_s3):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    add_meeting(conn, a, "m1", fake_s3=fake_s3, status="queued")
+    conn.execute("UPDATE jobs SET attempts=2, next_at=123, error='antes'")
+    original = fake_s3.delete_object
+
+    def boom(*args, **kwargs):
+        raise fake_s3.S3Error("HTTP 500: x", 500)
+    fake_s3.delete_object = boom
+    assert post(ca, "/reunioes/m1/apagar", page="/reunioes/m1").status_code == 502
+    job = conn.execute("SELECT * FROM jobs").fetchone()
+    assert (job["attempts"], job["next_at"], job["error"], job["status"]) == (2, 123, "antes", "queued")
+    assert conn.execute("SELECT deleting FROM meetings").fetchone()[0] == 0
+    fake_s3.delete_object = original
+    assert post(ca, "/reunioes/m1/apagar", page="/reunioes/m1").status_code == 303
+    assert conn.execute("SELECT count(*) FROM meetings").fetchone()[0] == 0

@@ -63,8 +63,9 @@ def recover(conn, *, now):
 def claim(conn, *, now):
     """Pega atomicamente o job `queued` mais antigo e o marca 'processing'; None se não há."""
     with _tx(conn):
-        job = conn.execute("SELECT * FROM jobs WHERE status='queued' AND next_at<=? ORDER BY id LIMIT 1",
-                           (_at(now),)).fetchone()
+        job = conn.execute("SELECT j.* FROM jobs j LEFT JOIN meetings m ON m.user_id=j.user_id AND m.id=j.meeting_id "
+                           "WHERE j.status='queued' AND j.next_at<=? AND COALESCE(m.deleting, 0)=0 "
+                           "ORDER BY j.id LIMIT 1", (_at(now),)).fetchone()
         if job is None:
             return None
         conn.execute("UPDATE jobs SET status='processing', updated_at=? WHERE id=?", (_at(now), job["id"]))

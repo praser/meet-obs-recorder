@@ -110,18 +110,21 @@ async def meeting_detail(request: Request, meeting_id: str, user=Depends(auth.cu
 def _delete_one(conn, s3, storage, user_id, meeting_id):
     """Apaga uma reunião (objetos e depois linhas), síncrono, numa conexão da thread atual.
 
-    O bloqueio de escrita só vale nos passos curtos de banco; as chamadas ao S3 rodam sem ele.
-    Passo 1 recusa se está em processamento e tira o job da fila (o worker não pega mais a reunião);
-    passo 3 confere de novo e só então apaga as linhas."""
+    tx1 marca `deleting=1` (a API recusa novos envios e o worker não pega o job) e tira o job da fila;
+    o S3 roda sem bloqueio de escrita; tx3 apaga as linhas. Se o S3 falha, desfaz a marca e devolve o job."""
     with _tx(conn):
-        meeting = conn.execute("SELECT status FROM meetings WHERE user_id=? AND id=?",
+        meeting = conn.execute("SELECT status, deleting FROM meetings WHERE user_id=? AND id=?",
                                (user_id, meeting_id)).fetchone()
         if meeting is None:
             return
         if meeting["status"] == "processing":
             raise Refused("A reunião está em processamento. Aguarde terminar para apagar.")
-        had_job = conn.execute("DELETE FROM jobs WHERE user_id=? AND meeting_id=? AND status='queued'",
-                               (user_id, meeting_id)).rowcount > 0
+        if meeting["deleting"]:
+            raise Refused("Esta reunião já está sendo apagada.")
+        conn.execute("UPDATE meetings SET deleting=1 WHERE user_id=? AND id=?", (user_id, meeting_id))
+        job = conn.execute("SELECT attempts, next_at, error FROM jobs WHERE user_id=? AND meeting_id=? "
+                           "AND status='queued' ORDER BY id LIMIT 1", (user_id, meeting_id)).fetchone()
+        conn.execute("DELETE FROM jobs WHERE user_id=? AND meeting_id=? AND status='queued'", (user_id, meeting_id))
         uploads = conn.execute("SELECT * FROM uploads WHERE user_id=? AND meeting_id=?",
                                (user_id, meeting_id)).fetchall()
     try:
@@ -133,17 +136,17 @@ def _delete_one(conn, s3, storage, user_id, meeting_id):
                 _ignore_404(s3.delete_object, s3, storage, key)
     except (s3.S3Error, OSError, http.client.HTTPException) as exc:
         log.error("falha ao apagar objetos do bucket (%s)", type(exc).__name__)
-        if had_job:
-            with _tx(conn):
-                conn.execute("INSERT INTO jobs(user_id, meeting_id, status, updated_at) VALUES (?,?, 'queued', ?)",
-                             (user_id, meeting_id, int(time.time())))
+        with _tx(conn):
+            if conn.execute("SELECT 1 FROM meetings WHERE user_id=? AND id=?", (user_id, meeting_id)).fetchone():
+                conn.execute("UPDATE meetings SET deleting=0 WHERE user_id=? AND id=?", (user_id, meeting_id))
+                if job is not None and conn.execute("SELECT 1 FROM jobs WHERE user_id=? AND meeting_id=?",
+                                                    (user_id, meeting_id)).fetchone() is None:
+                    conn.execute("INSERT INTO jobs(user_id, meeting_id, status, attempts, next_at, error, updated_at) "
+                                 "VALUES (?,?, 'queued', ?,?,?,?)",
+                                 (user_id, meeting_id, job["attempts"], job["next_at"], job["error"], int(time.time())))
         raise Refused("A remoção dos arquivos no armazenamento não foi concluída (alguns podem já ter sido "
                       "removidos). Tente de novo.", 502) from None
     with _tx(conn):
-        meeting = conn.execute("SELECT status FROM meetings WHERE user_id=? AND id=?",
-                               (user_id, meeting_id)).fetchone()
-        if meeting is not None and meeting["status"] == "processing":
-            raise Refused("A reunião entrou em processamento. Tente apagar novamente depois.")
         conn.execute("DELETE FROM jobs WHERE user_id=? AND meeting_id=?", (user_id, meeting_id))
         conn.execute("DELETE FROM uploads WHERE user_id=? AND meeting_id=?", (user_id, meeting_id))
         conn.execute("DELETE FROM meetings WHERE user_id=? AND id=?", (user_id, meeting_id))

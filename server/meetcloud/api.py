@@ -89,6 +89,13 @@ def _upload_data(meeting_row, kind="video"):
             "files": files, "upload": {"file": kind}}
 
 
+def _refuse_if_deleting(conn, user_id, meeting_id):
+    """Reunião em remoção (painel) conta como inexistente para novos envios."""
+    row = conn.execute("SELECT deleting FROM meetings WHERE user_id=? AND id=?", (user_id, meeting_id)).fetchone()
+    if row is not None and row["deleting"]:
+        raise HTTPException(409, "reunião está sendo apagada")
+
+
 def _status_of(row):
     return sorted(int(n) for n in json.loads(row["parts_json"]))
 
@@ -113,6 +120,7 @@ async def start_upload(request: Request, user=Depends(auth.api_user), conn=Depen
     url = _text(meeting.get("url"), "meeting.url")
     key = f"u/{user['id']}/{meeting_id}/{filename}"
     s3, settings, now = request.app.state.s3, request.app.state.settings, auth.now_of(request)
+    _refuse_if_deleting(conn, user["id"], meeting_id)
 
     def find_open():
         return conn.execute("SELECT * FROM uploads WHERE user_id=? AND meeting_id=? AND key=? AND size=? "
@@ -138,6 +146,12 @@ async def start_upload(request: Request, user=Depends(auth.api_user), conn=Depen
                 await run_in_threadpool(s3.abort_multipart, settings.storage, key, s3_upload_id)
         else:
             with _tx(conn):
+                try:
+                    _refuse_if_deleting(conn, user["id"], meeting_id)
+                except HTTPException:
+                    with contextlib.suppress(Exception):
+                        await run_in_threadpool(s3.abort_multipart, settings.storage, key, s3_upload_id)
+                    raise
                 conn.execute(
                     "INSERT INTO meetings(id, user_id, room, url, mac_path, status, created_at) "
                     "VALUES (?,?,?,?,?, 'uploading', ?) ON CONFLICT(user_id, id) DO UPDATE SET "
@@ -204,6 +218,7 @@ async def put_part(upload_id: int, n: int, request: Request, user=Depends(auth.a
     row = _upload_row(conn, user, upload_id)
     if row["status"] != "open":
         raise HTTPException(409, "envio não está aberto")
+    _refuse_if_deleting(conn, user["id"], row["meeting_id"])
     part_size = PART_SIZE
     total = _total_parts(row["size"], part_size)
     if not 1 <= n <= total:
@@ -270,6 +285,7 @@ async def put_part(upload_id: int, n: int, request: Request, user=Depends(auth.a
 
     now = auth.now_of(request)
     with _tx(conn):  # relê: partes concorrentes do mesmo envio gravam no mesmo JSON
+        _refuse_if_deleting(conn, user["id"], row["meeting_id"])
         current = _upload_row(conn, user, upload_id)
         parts = json.loads(current["parts_json"])
         parts[str(n)] = etag
@@ -295,6 +311,7 @@ async def complete_upload(upload_id: int, request: Request, user=Depends(auth.ap
         return {"status": "complete"}
     if row["status"] != "open":
         raise HTTPException(409, "envio não está aberto")
+    _refuse_if_deleting(conn, user["id"], row["meeting_id"])
     parts = json.loads(row["parts_json"])
     total = _total_parts(row["size"], row["part_size"])
     missing = [n for n in range(1, total + 1) if str(n) not in parts]
@@ -308,6 +325,7 @@ async def complete_upload(upload_id: int, request: Request, user=Depends(auth.ap
         log.warning("complete_multipart falhou: %s", error)
         raise HTTPException(502, "falha no armazenamento") from None
     with _tx(conn):
+        _refuse_if_deleting(conn, user["id"], row["meeting_id"])
         current = _upload_row(conn, user, upload_id)
         if current["status"] == "complete":
             return {"status": "complete"}
