@@ -12,6 +12,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime
+from urllib.parse import urlsplit
 from pathlib import Path
 
 CONFIG_PATH = Path(os.environ.get("MEET_WEBHOOKS_CONFIG") or Path.home() / ".config/meet-obs-recorder/webhooks.json")
@@ -22,7 +23,9 @@ RETRY_DELAYS = [2, 8]  # 3 attempts in total
 
 def log_line(message):
     LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(LOG_PATH, "a") as f:
+    fd = os.open(LOG_PATH, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    os.chmod(LOG_PATH, 0o600)
+    with os.fdopen(fd, "a") as f:
         f.write(f"{datetime.now().astimezone().isoformat(timespec='seconds')} {message}\n")
 
 
@@ -79,7 +82,11 @@ def deliver(hook, body, *, event, send=http_send, sleep=time.sleep, log=log_line
             outcome = f"HTTP {status}"
         except Exception as error:  # network errors, timeouts
             outcome = f"{type(error).__name__}: {error}"
-    log(f"falha ao entregar {event} para {hook['url']} após {len(RETRY_DELAYS) + 1} tentativas: {outcome}")
+    # Webhook URLs often carry tokens in the path or query (Slack, n8n): log only scheme and host.
+    parts = urlsplit(hook["url"])
+    safe_url = f"{parts.scheme}://{parts.netloc}"
+    outcome = (outcome or "").replace(hook["url"], safe_url)
+    log(f"falha ao entregar {event} para {safe_url} após {len(RETRY_DELAYS) + 1} tentativas: {outcome}")
     return False
 
 

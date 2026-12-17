@@ -148,7 +148,14 @@ export function createRecorder({
           await sleep(RETRY_DELAY_MS);
         }
         const renamed = await host.rename(outputPath, formatRecordingName(new Date(startedAt), room));
-        fire('recording.finished', { meeting, files: { video: { path: renamed.path, url: null } } });
+        fire('recording.finished', {
+          meeting,
+          files: {
+            video: { path: renamed.path, url: null },
+            audio: { path: null, url: null },
+            transcript: { path: null, url: null },
+          },
+        });
         try {
           await host.postProcess(renamed.path, meeting);
         } catch (error) {

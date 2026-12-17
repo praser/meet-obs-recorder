@@ -68,6 +68,11 @@ def language_code(name):
     return LANGUAGES.get(name.strip().lower(), name.strip().lower())
 
 
+def api_language(code):
+    """Only ISO-like codes are sent to the STT service; anything else lets the service auto-detect."""
+    return code if code and re.fullmatch(r"[a-z]{2,3}", code) else None
+
+
 def meeting_from_filename(path):
     m = NAME_RE.match(Path(path).stem)
     if not m:
@@ -141,6 +146,8 @@ class Steps:
                     proc = subprocess.Popen(args + ["-F", "stream=true"], stdin=subprocess.DEVNULL,
                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                     parsed = sse_to_text.main(proc.stdout, out)
+                    if parsed != 0:
+                        proc.kill()  # error event: stop curl instead of waiting for the rest of the stream
                     stderr = proc.stderr.read()
                     code = proc.wait()
                     if stderr:
@@ -203,7 +210,7 @@ def run(video, meeting, *, stt, steps, storage_enabled, emit, notify):
     try:
         language = language_code(stt.get("STT_LANGUAGE")) or language_code(steps.detect_language(audio))
         transcription["language"] = language
-        steps.transcribe(audio, part, language)
+        steps.transcribe(audio, part, api_language(language) if not stt.get("STT_LANGUAGE") else language)
     except Exception as error:
         return fail("transcription.failed", error)
     os.replace(part, txt)

@@ -249,7 +249,11 @@ test('emits lifecycle events in chronological order with one meeting id', async 
   assert.equal(meeting.room, 'abc-defg-hij');
   assert.equal(meeting.url, 'https://meet.google.com/abc-defg-hij');
   const finished = host.events[3][1];
-  assert.deepEqual(finished.files.video, { path: '/rec/2026-12-17 14-03 Meet abc-defg-hij.mkv', url: null });
+  assert.deepEqual(finished.files, {
+    video: { path: '/rec/2026-12-17 14-03 Meet abc-defg-hij.mkv', url: null },
+    audio: { path: null, url: null },
+    transcript: { path: null, url: null },
+  });
   assert.deepEqual(host.postMeeting, meeting);
 });
 

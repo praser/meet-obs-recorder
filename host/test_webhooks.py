@@ -80,11 +80,30 @@ class WebhooksTest(unittest.TestCase):
                        b"{}", event="recording.finished", send=send, sleep=lambda s: None, log=self.logs.append)
         self.assertFalse(ok)
         line = " ".join(self.logs)
-        self.assertIn("https://x/h", line)
+        self.assertIn("https://x ", line)
+        self.assertNotIn("https://x/h", line)
         self.assertIn("recording.finished", line)
         self.assertIn("503", line)
         self.assertNotIn("TOKEN", line)
         self.assertNotIn("SEGREDO", line)
+
+    def test_failure_log_hides_url_path_and_query(self):
+        url = "https://hooks.slack.com/services/T000/B000/SECRETTOKEN?sig=QUERYSECRET"
+        send = Sender([OSError(f"cannot reach {url}")] * 3)
+        w.deliver({"url": url}, b"{}", event="e", send=send, sleep=lambda s: None, log=self.logs.append)
+        line = " ".join(self.logs)
+        self.assertIn("https://hooks.slack.com", line)
+        self.assertNotIn("SECRETTOKEN", line)
+        self.assertNotIn("QUERYSECRET", line)
+
+    def test_log_file_is_private(self):
+        original = w.LOG_PATH
+        w.LOG_PATH = self.dir / "logs" / "webhooks.log"
+        try:
+            w.log_line("x")
+            self.assertEqual(w.LOG_PATH.stat().st_mode & 0o777, 0o600)
+        finally:
+            w.LOG_PATH = original
 
     def test_emit_sends_to_matching_hooks(self):
         self.write({"webhooks": [{"url": "u1", "events": ["*"]}, {"url": "u2", "events": ["other"]}]})

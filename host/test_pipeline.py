@@ -87,6 +87,32 @@ class PipelineTest(unittest.TestCase):
         self.assertIn(("transcribe", None), steps.calls)
         self.assertIsNone(self.events[-1][1]["transcription"]["language"])
 
+    def test_unmapped_detected_language_is_reported_but_not_sent(self):
+        steps = FakeSteps(detected="slovak")
+        self.assertEqual(self.run_pipeline(steps), 0)
+        self.assertIn(("transcribe", None), steps.calls)
+        self.assertEqual(self.events[-1][1]["transcription"]["language"], "slovak")
+
+    def test_stream_error_does_not_hang(self):
+        import os, stat, subprocess, time
+        bin_dir = Path(self.tmp.name) / "bin"
+        bin_dir.mkdir()
+        curl = bin_dir / "curl"
+        curl.write_text('#!/bin/sh\nprintf \'data: {"type":"error","message":"boom"}\\n\\n\'\nexec sleep 30\n')
+        curl.chmod(curl.stat().st_mode | stat.S_IEXEC)
+        old = os.environ["PATH"]
+        os.environ["PATH"] = f"{bin_dir}:{old}"
+        try:
+            steps = p.Steps({**p.STT_DEFAULTS}, None, lambda m: None)
+            audio = Path(self.tmp.name) / "a.m4a"
+            audio.write_text("a")
+            start = time.monotonic()
+            with self.assertRaises(RuntimeError):
+                steps.transcribe(str(audio), str(Path(self.tmp.name) / "a.txt.part"), "pt")
+            self.assertLess(time.monotonic() - start, 10)
+        finally:
+            os.environ["PATH"] = old
+
     def test_extraction_failure(self):
         steps = FakeSteps(fail="extract")
         self.assertEqual(self.run_pipeline(steps), 1)
