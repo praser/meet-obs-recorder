@@ -50,6 +50,10 @@ Anti-objetivos
   checagem e o envio); redirecionamentos não são seguidos.
 - **Vídeo pelo túnel Cloudflare: risco aceito.** Envio e download de vídeo passam pelo túnel; se a
   Cloudflare reclamar, muda-se depois.
+- **STT com cabeçalhos extras e por conta** (adendo do mesmo dia): o STT pode exigir cabeçalhos extras
+  (ex.: `CF-Access-Client-Id`/`CF-Access-Client-Secret`). Isso fica previsto na configuração do Mac
+  (`stt.env`), no `.env` do servidor (STT padrão) e **por conta na nuvem**: cada conta pode usar o
+  STT do serviço (padrão) ou o próprio (endereço, modelo, chave e cabeçalhos), configurado no painel.
 
 ## Abordagens consideradas
 
@@ -154,8 +158,11 @@ Anti-objetivos
   (`~/Library/Application Support/meet-obs-recorder/outbox/`) e são reenviados com o `timestamp` original
   na próxima vez que o ajudante rodar; descartados após 7 dias. Com `cloud.env` presente, o
   `webhooks.json` e o `stt.env` locais são **ignorados** (o ajudante avisa no log); não há migração automática.
-- **Configurações por usuário vs. do servidor:** URL e modelo do STT são do servidor (GPU única, um
-  trabalho por vez). Por usuário: idioma fixo opcional (vazio = detectar), webhooks.
+- **Configurações por usuário vs. do servidor:** o servidor tem um STT padrão (URL, modelo, chave,
+  cabeçalhos extras). Por usuário: idioma fixo opcional (vazio = detectar), webhooks e, opcionalmente,
+  um STT próprio (URL, modelo, chave, cabeçalhos — chave e valores de cabeçalho cifrados, nunca
+  mostrados de volta). O STT próprio segue o mesmo bloqueio de rede interna dos webhooks (checado no
+  cadastro e a cada uso, conexão no IP checado, sem redirecionamento). Um trabalho por vez continua.
 - **`files.*.path` nos webhooks do servidor:** `video.path` = caminho original no Mac (enviado no início
   do upload); `audio.path` e `transcript.path` = `null`. Os `url` são sempre os links do serviço.
 - **Conta desativada:** dados mantidos; o dono pode apagá-los à parte no painel.

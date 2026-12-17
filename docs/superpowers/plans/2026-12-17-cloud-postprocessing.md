@@ -22,7 +22,7 @@
 - Links de download: `https://<host>/d/<token>`, HMAC com usuário, objeto e validade **7 dias**; streaming com `Range`.
 - Webhooks por usuário: URL, método (padrão POST), cabeçalhos, eventos (lista ou `*`), segredo (cifrado com Fernet, chave no `.env`). Entrega: 3 tentativas, esperas 2 s e 8 s, timeout 10 s, `X-Meet-Signature: sha256=<hex>`. **Endereços privados, loopback, link-local, multicast, reservados, CGNAT e IPv4-mapeados bloqueados para todos**, checados no cadastro e a cada envio após resolver o DNS (conexão no IP checado); redirecionamentos não seguidos.
 - Eventos e corpo iguais ao PR #5. No servidor: `files.video.path` = caminho original no Mac; `audio.path`/`transcript.path` = `null`; `url` sempre links do serviço. `upload.*` cobre: vídeo vindo do Mac (`upload.started` ao abrir, `upload.finished` ao completar) e áudio/transcrição gravados no bucket.
-- STT (URL, modelo, chave) é do servidor; por usuário só **idioma fixo opcional** (vazio = detectar). **Um trabalho por vez.**
+- STT padrão do servidor (URL, modelo, chave, cabeçalhos extras); por usuário: **idioma fixo opcional** (vazio = detectar) e, opcionalmente, **STT próprio** (Task 13). **Um trabalho por vez.**
 - Mac: com `~/.config/meet-obs-recorder/cloud.env` (600; `MEET_CLOUD_URL`, `MEET_CLOUD_KEY`) o `webhooks.json`/`stt.env` locais são ignorados (aviso no log). Caixa de saída `~/Library/Application Support/meet-obs-recorder/outbox/`, eventos descartados após **7 dias**. Arquivo local nunca apagado. Cliente só stdlib, compatível com Python 3.9.
 - Segredos (chaves de envio, segredos de webhook, chave Resend, credenciais S3, chave Fernet, tokens) nunca em log, URL de terceiros, argv ou git.
 - Textos da interface em pt-BR.
@@ -240,6 +240,23 @@
 - [ ] **Step 2:** Teste ponta a ponta local: criar dono (CLI), login pelo link do log, gerar chave, `host/cloud.py upload` de um vídeo de teste com nome acentuado contra `http://127.0.0.1:8080`, receptor de webhook local com `ALLOW_PRIVATE_WEBHOOKS_FOR_TESTS=1` (T4). Expected: `processing.finished` com 3 links que baixam arquivos idênticos.
 - [ ] **Step 3:** Scripts do homelab escritos e revisados (sem executar contra o pve1 — criação do CT é ação do dono).
 - [ ] **Step 4: Commit** em cada repositório (`feat(server): imagem e compose`; no homelab `feat(meet-cloud): CT, rota e documentação`).
+
+### Task 13: STT com cabeçalhos extras e STT por conta
+
+(Adendo do dono em 17/12; executar antes da Task 12.)
+
+**Files:** Modify `host/pipeline.py`, `host/test_pipeline.py`, `server/meetcloud/{config,db,panel,worker}.py`, templates da conta, `server/.env.example`, `README.md`; Test `server/tests/test_stt_account.py`
+
+**Interfaces:**
+- Cabeçalhos extras: objeto JSON `{"Nome": "valor"}`. No Mac, linha `STT_HEADERS={...}` no `stt.env` (ou variável de ambiente); no servidor, `STT_HEADERS` no `.env` (opcional, padrão `{}`, `repr=False`).
+- `pipeline.parse_headers(text) -> dict` valida: nomes só com caracteres de token (RFC 7230), sem `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Content-Type`, `Authorization` (a chave vai em `STT_API_KEY`), comparação sem caixa; valores sem CR/LF/NUL; JSON inválido → erro claro sem ecoar valores.
+- `Steps._with_auth` escreve chave **e** cabeçalhos extras no mesmo arquivo 600 (`curl -H @arquivo`); o arquivo é criado se houver qualquer um dos dois. Nada disso em argv ou log.
+- Por conta: migração nova em `users`: `stt_url`, `stt_model`, `stt_key_enc`, `stt_headers_enc` (nulos = usar o STT do serviço). Painel `/conta`, seção "Transcrição": "STT do serviço" (padrão) ou "STT próprio" (URL, modelo obrigatório, chave só de escrita — vazio mantém a atual —, cabeçalhos: nomes listados, valores mascarados; editar substitui todos). URL validada com `hooks.check_url` (privados bloqueados, `allow_private` só pelo ajuste de teste) e exige `https` (http só com o ajuste de teste). CSRF; outro usuário nunca vê nem altera.
+- Worker: com STT próprio, usa URL/modelo/chave/cabeçalhos da conta; **a cada uso** roda `check_url` e passa ao curl `--resolve host:porta:ip` com o IP checado, `--proto =https` (ou `=http,https` só no ajuste de teste) e sem `-L`. Falha → `transcription.failed` com mensagem fixa; log só com esquema+host. `transcription.model` nos eventos = modelo usado.
+- [ ] **Step 1: Testes que falham:** `parse_headers` (válidos, proibidos, CR/LF, JSON ruim); arquivo de cabeçalhos com chave + extras, permissão 600, ausente do argv; `stt.env` com `STT_HEADERS`; conta salva STT próprio cifrado e a página não mostra chave nem valores; URL privada recusada no cadastro e no uso; worker usa o STT da conta com `--resolve` e o do serviço quando vazio; outro usuário → 404.
+- [ ] **Step 2: Implementar.**
+- [ ] **Step 3:** `npm run test:all` e `/usr/bin/python3 -m unittest discover -s host`. Expected: tudo passa.
+- [ ] **Step 4: Commit:** `feat: cabeçalhos extras no STT e STT por conta`
 
 ### Task 12: Entrega ao dono
 
