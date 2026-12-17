@@ -6,6 +6,7 @@ import json
 import struct
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import cloud
@@ -55,6 +56,33 @@ def _obs_running(run):
     return run(["pgrep", "-x", "OBS"], capture_output=True).returncode == 0
 
 
+QUIT_SCRIPT = ["osascript", "-e", "with timeout of 10 seconds", "-e", 'quit app "OBS"', "-e", "end timeout"]
+QUIT_WAIT_S = 15
+
+
+def _wait_obs_exit(run, sleep, seconds):
+    for _ in range(seconds):
+        if not _obs_running(run):
+            return True
+        sleep(1)
+    return not _obs_running(run)
+
+
+def _quit_obs(run, sleep):
+    """Asks OBS to quit and waits for it to exit. OBS often answers the quit Apple event with
+    "User canceled" (-128) and then closes on its own (OBSBasic::closeEvent ignores the event and
+    quits later), so the osascript status alone says nothing: what counts is the process going
+    away. If it stays, SIGTERM (OBS handles it like a normal quit)."""
+    result = run(QUIT_SCRIPT, capture_output=True, text=True)
+    if _wait_obs_exit(run, sleep, QUIT_WAIT_S):
+        return {"ok": True}
+    run(["pkill", "-TERM", "-x", "OBS"], capture_output=True)
+    if _wait_obs_exit(run, sleep, QUIT_WAIT_S):
+        return {"ok": True}
+    detail = (getattr(result, "stderr", "") or "").strip() or f"osascript saiu com {result.returncode}"
+    return {"ok": False, "error": f"o OBS não fechou ({detail})"}
+
+
 def _clear_stale_sentinels(config_path):
     """OBS 33 can crash while quitting (ScreenCaptureKit audio), leaving run_* markers that make
     the next launch stop at the "not shut down correctly / Safe Mode" dialog. Only call when OBS
@@ -86,7 +114,7 @@ def _cloud_post_process(path, meeting, spawn_cloud):
     return {"ok": True}
 
 
-def handle(msg, *, config_path=CONFIG_PATH, run=subprocess.run, popen=subprocess.Popen,
+def handle(msg, *, config_path=CONFIG_PATH, run=subprocess.run, popen=subprocess.Popen, sleep=time.sleep,
            spawn_emit=webhooks.spawn_emit, load_cloud=None, spawn_cloud=None, log=None):
     # Resolved at call time (not bound as defaults) so tests can patch the module attributes.
     load_cloud = load_cloud or cloud.load_config
@@ -109,8 +137,7 @@ def handle(msg, *, config_path=CONFIG_PATH, run=subprocess.run, popen=subprocess
             run(["open", "-g", "-a", "OBS", "--args", "--minimize-to-tray", "--disable-shutdown-check"], check=True)
             return {"ok": True}
         if cmd == "quit-obs":
-            run(["osascript", "-e", "with timeout of 10 seconds", "-e", 'quit app "OBS"', "-e", "end timeout"], check=True)
-            return {"ok": True}
+            return _quit_obs(run, sleep)
         if cmd == "rename":
             return _rename(msg.get("path", ""), msg.get("base", ""))
         if cmd == "cloud-flush":

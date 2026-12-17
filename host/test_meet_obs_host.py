@@ -97,10 +97,47 @@ class HostTest(unittest.TestCase):
         h.handle({"cmd": "launch-obs"}, config_path=self.config, run=fake_run(0))
         self.assertTrue(all(f.exists() for f in files))
 
+    def quit_run(self, osascript_code, running_for, stderr=""):
+        """pgrep says OBS is running for the first `running_for` checks, then gone."""
+        calls, checks = [], [0]
+
+        def run(argv, **kwargs):
+            calls.append(argv)
+            if argv[0] == "pgrep":
+                checks[0] += 1
+                return subprocess.CompletedProcess(argv, 0 if checks[0] <= running_for else 1)
+            if argv[0] == "osascript":
+                return subprocess.CompletedProcess(argv, osascript_code, "", stderr)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        run.calls = calls
+        return run
+
+    def quit(self, run):
+        return h.handle({"cmd": "quit-obs"}, config_path=self.config, run=run, sleep=lambda s: None)
+
     def test_quit_obs_command(self):
-        run = fake_run()
-        self.assertEqual(h.handle({"cmd": "quit-obs"}, config_path=self.config, run=run), {"ok": True})
-        self.assertEqual(run.calls, [["osascript", "-e", "with timeout of 10 seconds", "-e", 'quit app "OBS"', "-e", "end timeout"]])
+        run = self.quit_run(0, running_for=0)
+        self.assertEqual(self.quit(run), {"ok": True})
+        self.assertEqual(run.calls[0], h.QUIT_SCRIPT)
+        self.assertNotIn("pkill", [c[0] for c in run.calls])
+
+    def test_quit_obs_user_canceled_but_exits(self):
+        # OBS answers the quit event with -128 and then closes by itself.
+        run = self.quit_run(1, running_for=3, stderr="OBS got an error: User canceled. (-128)")
+        self.assertEqual(self.quit(run), {"ok": True})
+        self.assertNotIn("pkill", [c[0] for c in run.calls])
+
+    def test_quit_obs_falls_back_to_sigterm(self):
+        run = self.quit_run(1, running_for=h.QUIT_WAIT_S + 2, stderr="(-128)")
+        self.assertEqual(self.quit(run), {"ok": True})
+        self.assertIn(["pkill", "-TERM", "-x", "OBS"], run.calls)
+
+    def test_quit_obs_reports_when_obs_stays(self):
+        run = self.quit_run(1, running_for=10_000, stderr="execution error: User canceled. (-128)")
+        resp = self.quit(run)
+        self.assertFalse(resp["ok"])
+        self.assertIn("-128", resp["error"])
 
     def test_rename(self):
         src = self.dir / "2026-12-17_14-03-22.mkv"
