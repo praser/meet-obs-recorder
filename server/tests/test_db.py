@@ -55,3 +55,32 @@ def test_settings_missing_secret_names_variable(settings):
             config.Settings.from_env(broken)
         assert name in str(exc.value)
     assert config.Settings.from_env({**env, "SECURE_COOKIES": "false"}).SECURE_COOKIES is False
+
+
+class _RacingConn:
+    """Runs `before_begin` once, right before the first BEGIN: another process migrating in between."""
+
+    def __init__(self, real, before_begin):
+        self._real, self._hook = real, before_begin
+
+    def execute(self, sql, *args):
+        if sql.startswith("BEGIN") and self._hook:
+            hook, self._hook = self._hook, None
+            hook()
+        return self._real.execute(sql, *args)
+
+
+def test_migrate_concurrent_processes(settings):
+    a = db.connect(settings.DB_PATH)
+    b = db.connect(settings.DB_PATH)
+    db.migrate(_RacingConn(b, lambda: db.migrate(a)))
+    assert b.execute("PRAGMA user_version").fetchone()[0] == len(db.MIGRATIONS)
+    a.close()
+    b.close()
+
+
+def test_settings_repr_hides_secrets(settings):
+    for text in (repr(settings), str(settings)):
+        for secret in (settings.DATA_KEY, settings.LINK_KEY, settings.RESEND_API_KEY,
+                       settings.S3_SECRET_ACCESS_KEY, settings.STT_API_KEY):
+            assert secret not in text

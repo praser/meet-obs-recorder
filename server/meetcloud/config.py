@@ -1,4 +1,4 @@
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 
 REQUIRED = (
     "BASE_URL", "DB_PATH", "DATA_KEY", "LINK_KEY", "RESEND_API_KEY",
@@ -12,16 +12,16 @@ _TRUE = {"1", "true", "yes", "on"}
 class Settings:
     BASE_URL: str
     DB_PATH: str
-    DATA_KEY: str
-    LINK_KEY: str
-    RESEND_API_KEY: str
+    DATA_KEY: str = field(repr=False)
+    LINK_KEY: str = field(repr=False)
+    RESEND_API_KEY: str = field(repr=False)
     S3_ENDPOINT: str
     S3_BUCKET: str
     S3_ACCESS_KEY_ID: str
-    S3_SECRET_ACCESS_KEY: str
+    S3_SECRET_ACCESS_KEY: str = field(repr=False)
     STT_URL: str
     STT_MODEL: str
-    STT_API_KEY: str
+    STT_API_KEY: str = field(repr=False)
     TMP_DIR: str
     MAIL_FROM: str = "Meet <meet@rocketcode.sh>"
     S3_REGION: str = "us-east-1"

@@ -113,16 +113,20 @@ def connect(path):
 
 
 def migrate(conn):
-    """Applies pending migrations in order; idempotent, tracked by PRAGMA user_version."""
-    version = conn.execute("PRAGMA user_version").fetchone()[0]
-    for number in range(version, len(MIGRATIONS)):
-        conn.execute("BEGIN IMMEDIATE")
-        try:
+    """Applies pending migrations in order; idempotent and safe across processes.
+
+    The write lock is taken before the version is read, so a process that lost
+    the race sees the winner's user_version and skips the steps already applied.
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        for number in range(version, len(MIGRATIONS)):
             for statement in MIGRATIONS[number].split(";\n"):
                 if statement.strip():
                     conn.execute(statement)
             conn.execute(f"PRAGMA user_version = {number + 1}")
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
