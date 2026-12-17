@@ -1,0 +1,352 @@
+import json
+import re
+
+import pytest
+from fastapi.testclient import TestClient
+
+from meetcloud import crypto, db
+from test_auth import add_user, clock, client, csrf_from, login, mailer, page_csrf  # noqa: F401
+
+PUBLIC = "https://93.184.216.34/hook"
+
+
+def as_user(client, conn, outbox, email, owner=False):
+    uid = add_user(conn, email, owner=owner)
+    other = TestClient(client.app)
+    login(other, outbox, email)
+    return uid, other
+
+
+def add_meeting(conn, uid, mid="m1", status="done", with_upload=True, upload_status="complete", fake_s3=None, room="abc-defg-hij"):
+    conn.execute("INSERT INTO meetings(id, user_id, room, status, created_at, language) VALUES (?,?,?,?,1800000000,'pt')",
+                 (mid, uid, room, status))
+    key = f"u/{uid}/{mid}/video.mov"
+    if with_upload:
+        conn.execute("INSERT INTO uploads(user_id, meeting_id, key, s3_upload_id, size, part_size, status, updated_at) "
+                     "VALUES (?,?,?,?,10,10,?,0)", (uid, mid, key, "up-open", upload_status))
+        conn.execute("INSERT INTO jobs(user_id, meeting_id, status, updated_at) VALUES (?,?, 'queued', 0)", (uid, mid))
+    if fake_s3 is not None:
+        fake_s3.objects[key] = b"video"
+        fake_s3.objects[f"u/{uid}/{mid}/video.m4a"] = b"audio"
+        fake_s3.objects[f"u/{uid}/{mid}/video.txt"] = b"texto"
+    return key
+
+
+def post(c, path, data=None, page="/webhooks"):
+    return c.post(path, data={**(data or {}), "csrf": page_csrf(c, page)}, follow_redirects=False)
+
+
+def hook_form(**over):
+    form = {"url": PUBLIC, "method": "POST", "events": ["*"], "headers": ""}
+    form.update(over)
+    return form
+
+
+# ---------- reuniões ----------
+
+def test_meetings_list_only_own(client, conn, outbox_mail):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    b = add_user(conn, "b@example.com")
+    add_meeting(conn, a, "mine", room="sala-minha")
+    add_meeting(conn, b, "theirs", room="sala-alheia")
+    page = ca.get("/")
+    assert page.status_code == 200
+    assert "sala-minha" in page.text and "sala-alheia" not in page.text
+    assert "/reunioes/mine/arquivo/video" in page.text
+
+
+def test_meeting_other_user_404(client, conn, outbox_mail, fake_s3):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    b = add_user(conn, "b@example.com")
+    key = add_meeting(conn, b, "theirs", fake_s3=fake_s3)
+    assert ca.get("/reunioes/theirs").status_code == 404
+    assert post(ca, "/reunioes/theirs/apagar", page="/").status_code == 404
+    assert key in fake_s3.objects
+    assert conn.execute("SELECT count(*) FROM meetings WHERE user_id=?", (b,)).fetchone()[0] == 1
+
+
+def test_meeting_detail_shows_own(client, conn, outbox_mail, fake_s3):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    add_meeting(conn, a, "m1", fake_s3=fake_s3)
+    page = ca.get("/reunioes/m1")
+    assert page.status_code == 200 and "abc-defg-hij" in page.text
+    assert "/reunioes/m1/arquivo/transcript" in page.text
+
+
+def test_delete_meeting_removes_objects(client, conn, outbox_mail, fake_s3):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    b = add_user(conn, "b@example.com")
+    add_meeting(conn, a, "m1", fake_s3=fake_s3)
+    add_meeting(conn, b, "m1", fake_s3=fake_s3)
+    resp = post(ca, "/reunioes/m1/apagar", page="/reunioes/m1")
+    assert resp.status_code == 303
+    assert sorted(fake_s3.objects) == [f"u/{b}/m1/video.m4a", f"u/{b}/m1/video.mov", f"u/{b}/m1/video.txt"]
+    assert conn.execute("SELECT count(*) FROM meetings WHERE user_id=?", (a,)).fetchone()[0] == 0
+    assert conn.execute("SELECT count(*) FROM jobs WHERE user_id=?", (a,)).fetchone()[0] == 0
+    assert conn.execute("SELECT count(*) FROM uploads WHERE user_id=?", (a,)).fetchone()[0] == 0
+    assert conn.execute("SELECT count(*) FROM meetings WHERE user_id=?", (b,)).fetchone()[0] == 1
+
+
+def test_delete_meeting_refused_while_processing(client, conn, outbox_mail, fake_s3):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    add_meeting(conn, a, "m1", status="processing", fake_s3=fake_s3)
+    resp = post(ca, "/reunioes/m1/apagar", page="/reunioes/m1")
+    assert resp.status_code == 409 and "processamento" in resp.text
+    assert len(fake_s3.objects) == 3
+    assert conn.execute("SELECT count(*) FROM meetings").fetchone()[0] == 1
+
+
+def test_delete_uploading_meeting_aborts_open_upload(client, conn, outbox_mail, fake_s3):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    add_meeting(conn, a, "m1", status="uploading", upload_status="open")
+    fake_s3.multiparts["up-open"] = {"key": f"u/{a}/m1/video.mov", "parts": {1: b"x"}}
+    assert post(ca, "/reunioes/m1/apagar", page="/reunioes/m1").status_code == 303
+    assert "up-open" not in fake_s3.multiparts
+    assert conn.execute("SELECT count(*) FROM meetings").fetchone()[0] == 0
+
+
+def test_delete_meeting_storage_failure_keeps_rows(client, conn, outbox_mail, fake_s3):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    add_meeting(conn, a, "m1", fake_s3=fake_s3)
+
+    def boom(*args, **kwargs):
+        raise fake_s3.S3Error("HTTP 500: x", 500)
+    fake_s3.delete_object = boom
+    resp = post(ca, "/reunioes/m1/apagar", page="/reunioes/m1")
+    assert resp.status_code == 502
+    assert conn.execute("SELECT count(*) FROM meetings").fetchone()[0] == 1
+
+
+# ---------- webhooks ----------
+
+def test_webhook_private_url_rejected_with_message(client, conn, outbox_mail, caplog):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    caplog.set_level("DEBUG")
+    resp = post(ca, "/webhooks", hook_form(url="http://127.0.0.1:8080/segredo-na-url"))
+    assert resp.status_code == 400
+    assert "não é permitido" in resp.text or "interna" in resp.text
+    assert conn.execute("SELECT count(*) FROM webhooks").fetchone()[0] == 0
+    assert "segredo-na-url" not in caplog.text
+
+
+def test_webhook_invalid_url_rejected(client, conn, outbox_mail):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    for url in ("ftp://example.com/x", "isso nao e url", ""):
+        assert post(ca, "/webhooks", hook_form(url=url)).status_code == 400
+    assert conn.execute("SELECT count(*) FROM webhooks").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("over", [
+    {"method": "TRACE"},
+    {"events": ["nao.existe"]},
+    {"events": []},
+    {"headers": "Host: x"},
+    {"headers": "content-LENGTH: 1"},
+    {"headers": "Transfer-Encoding: chunked"},
+    {"headers": "Connection: close"},
+    {"headers": "Bad Name: x"},
+    {"headers": "X-A: a\x00b"},
+    {"headers": "X-A: a\rb: c"},
+    {"headers": "sem-dois-pontos"},
+    {"headers": "X-A: 1\nx-a: 2"},
+])
+def test_webhook_validation_rejects(client, conn, outbox_mail, over):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    assert post(ca, "/webhooks", hook_form(**over)).status_code == 400
+    assert conn.execute("SELECT count(*) FROM webhooks").fetchone()[0] == 0
+
+
+def test_webhook_allow_private_for_tests(client, conn, outbox_mail, settings):
+    import dataclasses
+    client.app.state.settings = dataclasses.replace(settings, ALLOW_PRIVATE_WEBHOOKS_FOR_TESTS=True)
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    assert post(ca, "/webhooks", hook_form(url="http://127.0.0.1:9/x")).status_code == 200
+
+
+def test_webhook_secret_stored_encrypted_not_shown(client, conn, outbox_mail, settings):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    resp = post(ca, "/webhooks", hook_form(method="put", events=["upload.finished", "meeting.started"],
+                                           headers="Authorization: Bearer tok-123\nX-Extra: valor-secreto"))
+    assert resp.status_code == 200
+    secret = re.search(r"whsec_[\w-]+", resp.text).group(0)
+    row = conn.execute("SELECT * FROM webhooks").fetchone()
+    assert row["method"] == "PUT"
+    assert json.loads(row["events_json"]) == ["upload.finished", "meeting.started"]
+    assert secret not in row["secret_enc"] and crypto.open_(settings.DATA_KEY, row["secret_enc"]) == secret
+    assert "tok-123" not in row["headers_enc"]
+    assert json.loads(crypto.open_(settings.DATA_KEY, row["headers_enc"])) == {
+        "Authorization": "Bearer tok-123", "X-Extra": "valor-secreto"}
+    assert "tok-123" not in resp.text and "valor-secreto" not in resp.text
+    for path in ("/webhooks", f"/webhooks/{row['id']}"):
+        page = ca.get(path)
+        assert secret not in page.text and "tok-123" not in page.text and "valor-secreto" not in page.text
+        assert "definido" in page.text and "Authorization" in page.text
+
+
+def test_webhook_secret_rotation_shown_once(client, conn, outbox_mail, settings):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    first = re.search(r"whsec_[\w-]+", post(ca, "/webhooks", hook_form()).text).group(0)
+    hid = conn.execute("SELECT id FROM webhooks").fetchone()[0]
+    resp = post(ca, f"/webhooks/{hid}/segredo")
+    second = re.search(r"whsec_[\w-]+", resp.text).group(0)
+    assert second != first
+    assert crypto.open_(settings.DATA_KEY, conn.execute("SELECT secret_enc FROM webhooks").fetchone()[0]) == second
+    assert second not in ca.get("/webhooks").text
+
+
+def test_webhook_edit_keeps_secret_and_headers_when_blank(client, conn, outbox_mail, settings):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    post(ca, "/webhooks", hook_form(headers="X-Token: abc"))
+    before = conn.execute("SELECT * FROM webhooks").fetchone()
+    resp = post(ca, f"/webhooks/{before['id']}", hook_form(url="https://93.184.216.34/novo", method="PATCH",
+                                                            events=["*"], headers=""), page=f"/webhooks/{before['id']}")
+    assert resp.status_code == 303
+    after = conn.execute("SELECT * FROM webhooks").fetchone()
+    assert after["url"].endswith("/novo") and after["method"] == "PATCH"
+    assert after["secret_enc"] == before["secret_enc"] and after["headers_enc"] == before["headers_enc"]
+    post(ca, f"/webhooks/{before['id']}", hook_form(headers="X-Novo: 1"), page=f"/webhooks/{before['id']}")
+    assert json.loads(crypto.open_(settings.DATA_KEY, conn.execute("SELECT headers_enc FROM webhooks").fetchone()[0])) == {"X-Novo": "1"}
+    post(ca, f"/webhooks/{before['id']}", hook_form(clear_headers="1"), page=f"/webhooks/{before['id']}")
+    assert conn.execute("SELECT headers_enc FROM webhooks").fetchone()[0] == ""
+
+
+def test_webhook_edit_validates(client, conn, outbox_mail):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    post(ca, "/webhooks", hook_form())
+    hid = conn.execute("SELECT id FROM webhooks").fetchone()[0]
+    resp = post(ca, f"/webhooks/{hid}", hook_form(url="http://10.0.0.1/x"), page=f"/webhooks/{hid}")
+    assert resp.status_code == 400
+    assert conn.execute("SELECT url FROM webhooks").fetchone()[0] == PUBLIC
+
+
+def test_webhook_delete(client, conn, outbox_mail):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    post(ca, "/webhooks", hook_form())
+    hid = conn.execute("SELECT id FROM webhooks").fetchone()[0]
+    assert post(ca, f"/webhooks/{hid}/apagar").status_code == 303
+    assert conn.execute("SELECT count(*) FROM webhooks").fetchone()[0] == 0
+
+
+def test_webhook_other_user_404(client, conn, outbox_mail, settings):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    b = add_user(conn, "b@example.com")
+    hid = conn.execute("INSERT INTO webhooks(user_id, url, secret_enc) VALUES (?,?,?)",
+                       (b, PUBLIC, crypto.seal(settings.DATA_KEY, "s"))).lastrowid
+    assert ca.get(f"/webhooks/{hid}").status_code == 404
+    assert post(ca, f"/webhooks/{hid}", hook_form()).status_code == 404
+    assert post(ca, f"/webhooks/{hid}/segredo").status_code == 404
+    assert post(ca, f"/webhooks/{hid}/apagar").status_code == 404
+    assert "93.184.216.34" not in ca.get("/webhooks").text
+    assert conn.execute("SELECT count(*) FROM webhooks").fetchone()[0] == 1
+
+
+def test_panel_posts_require_csrf(client, conn, outbox_mail):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com", owner=True)
+    add_meeting(conn, a, "m1", status="done")
+    conn.execute("INSERT INTO webhooks(user_id, url) VALUES (?,?)", (a, PUBLIC))
+    paths = ["/reunioes/m1/apagar", "/webhooks", "/webhooks/1", "/webhooks/1/segredo", "/webhooks/1/apagar",
+             "/conta/idioma", "/dono/usuarios/99/reativar", "/dono/usuarios/99/apagar-dados"]
+    for path in paths:
+        assert ca.post(path, data={"url": PUBLIC}).status_code == 403, path
+    assert ca.post("/webhooks", data={"url": PUBLIC, "csrf": "errado"}).status_code == 403
+
+
+# ---------- conta ----------
+
+def test_language_validation(client, conn, outbox_mail):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+
+    def set_lang(value):
+        return post(ca, "/conta/idioma", {"language": value}, page="/conta")
+
+    assert set_lang("en").status_code == 303
+    assert conn.execute("SELECT language FROM users WHERE id=?", (a,)).fetchone()[0] == "en"
+    assert set_lang("").status_code == 303
+    assert conn.execute("SELECT language FROM users WHERE id=?", (a,)).fetchone()[0] == ""
+    assert set_lang("Portuguese").status_code == 303
+    assert conn.execute("SELECT language FROM users WHERE id=?", (a,)).fetchone()[0] == "pt"
+    set_lang("en")
+    for bad in ("klingon", "e", "e1", "../x", "<script>"):
+        assert set_lang(bad).status_code == 400, bad
+        assert conn.execute("SELECT language FROM users WHERE id=?", (a,)).fetchone()[0] == "en"
+    assert "en" in ca.get("/conta").text
+
+
+def test_account_page_has_logout_all(client, conn, outbox_mail):
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    assert "/sair-de-todos" in ca.get("/conta").text
+
+
+# ---------- dono ----------
+
+def test_owner_page_404_for_non_owner(client, conn, outbox_mail):
+    owner = add_user(conn, "dono@example.com", owner=True)
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    assert ca.get("/dono").status_code == 404
+    for path in (f"/dono/usuarios/{a}/reativar", f"/dono/usuarios/{owner}/apagar-dados", "/dono/convites"):
+        assert post(ca, path).status_code == 404, path
+
+
+def test_owner_page_lists_users_and_space(client, conn, outbox_mail):
+    o, co = as_user(client, conn, outbox_mail, "dono@example.com", owner=True)
+    b = add_user(conn, "b@example.com")
+    add_meeting(conn, b, "m1")
+    conn.execute("UPDATE uploads SET size=? WHERE user_id=?", (5 * 1024 * 1024, b))
+    page = co.get("/dono")
+    assert page.status_code == 200 and "b@example.com" in page.text and "5,0 MB" in page.text
+    assert f"/dono/usuarios/{b}/desativar" in page.text
+    assert f"/dono/usuarios/{o}/desativar" not in page.text
+    assert "/dono/convites" in page.text
+
+
+def test_owner_deactivate_and_reactivate(client, conn, outbox_mail):
+    o, co = as_user(client, conn, outbox_mail, "dono@example.com", owner=True)
+    b = add_user(conn, "b@example.com")
+    assert post(co, f"/dono/usuarios/{b}/desativar", page="/dono").status_code == 303
+    assert conn.execute("SELECT active FROM users WHERE id=?", (b,)).fetchone()[0] == 0
+    assert f"/dono/usuarios/{b}/reativar" in co.get("/dono").text
+    assert post(co, f"/dono/usuarios/{b}/reativar", page="/dono").status_code == 303
+    assert conn.execute("SELECT active FROM users WHERE id=?", (b,)).fetchone()[0] == 1
+    assert post(co, f"/dono/usuarios/{o}/desativar", page="/dono").status_code == 404
+    assert post(co, "/dono/usuarios/9999/reativar", page="/dono").status_code == 404
+
+
+def test_owner_creates_invite_from_panel(client, conn, outbox_mail):
+    o, co = as_user(client, conn, outbox_mail, "dono@example.com", owner=True)
+    resp = post(co, "/dono/convites", page="/dono")
+    assert resp.status_code == 200 and "/convite/" in resp.text
+
+
+def test_owner_deletes_user_data(client, conn, outbox_mail, fake_s3):
+    o, co = as_user(client, conn, outbox_mail, "dono@example.com", owner=True)
+    b = add_user(conn, "b@example.com")
+    add_meeting(conn, b, "m1", fake_s3=fake_s3)
+    add_meeting(conn, b, "m2", fake_s3=fake_s3)
+    add_meeting(conn, o, "own", fake_s3=fake_s3)
+    resp = post(co, f"/dono/usuarios/{b}/apagar-dados", page="/dono")
+    assert resp.status_code == 303
+    assert all(not k.startswith(f"u/{b}/") for k in fake_s3.objects) and len(fake_s3.objects) == 3
+    assert conn.execute("SELECT count(*) FROM meetings WHERE user_id=?", (b,)).fetchone()[0] == 0
+    assert conn.execute("SELECT count(*) FROM users WHERE id=?", (b,)).fetchone()[0] == 1
+    assert conn.execute("SELECT count(*) FROM meetings WHERE user_id=?", (o,)).fetchone()[0] == 1
+    assert post(co, f"/dono/usuarios/{o}/apagar-dados", page="/dono").status_code == 404
+
+
+def test_owner_delete_user_data_refused_while_processing(client, conn, outbox_mail, fake_s3):
+    o, co = as_user(client, conn, outbox_mail, "dono@example.com", owner=True)
+    b = add_user(conn, "b@example.com")
+    add_meeting(conn, b, "m1", fake_s3=fake_s3)
+    add_meeting(conn, b, "m2", status="processing", fake_s3=fake_s3)
+    resp = post(co, f"/dono/usuarios/{b}/apagar-dados", page="/dono")
+    assert resp.status_code == 409
+    assert conn.execute("SELECT count(*) FROM meetings WHERE user_id=?", (b,)).fetchone()[0] == 2
+    assert len(fake_s3.objects) == 6
+
+
+def test_keys_page_restyled_and_nav(client, conn, outbox_mail):
+    o, co = as_user(client, conn, outbox_mail, "dono@example.com", owner=True)
+    page = co.get("/chaves").text
+    assert "/static/style.css" in page and 'href="/webhooks"' in page and 'href="/dono"' in page
+    assert co.get("/static/style.css").status_code == 200
+    a, ca = as_user(client, conn, outbox_mail, "a@example.com")
+    assert 'href="/dono"' not in ca.get("/chaves").text

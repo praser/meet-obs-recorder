@@ -3,5 +3,5 @@
 {% block content %}
 <h1>{{ title }}</h1>
 <p>{{ message }}</p>
-<p><a href="/entrar">Voltar para a entrada</a></p>
+<p>{% if user %}<a href="/">Voltar ao painel</a>{% else %}<a href="/entrar">Voltar para a entrada</a>{% endif %}</p>
 {% endblock %}

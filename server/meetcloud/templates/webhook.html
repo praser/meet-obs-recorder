@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}Editar webhook — Meet{% endblock %}
+{% block content %}
+<p><a href="/webhooks">← Webhooks</a></p>
+<h1>Editar webhook</h1>
+{% if error %}<div class="error">{{ error }}</div>{% endif %}
+<p>Segredo: {% if hook.secret_enc %}definido (não é exibido novamente){% else %}não definido{% endif %}</p>
+<p>Cabeçalhos atuais:
+  {% for name in header_names %}{{ name }}: {{ mask }}{% if not loop.last %}, {% endif %}{% else %}nenhum{% endfor %}
+</p>
+<form method="post" action="/webhooks/{{ hook.id }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  {% set url = hook.url %}{% set method = hook.method %}{% set selected = events_selected %}
+  {% include "_hook_fields.html" %}
+  <p class="muted">Deixe os cabeçalhos em branco para manter os atuais; preencher substitui todos.</p>
+  <label><input type="checkbox" name="clear_headers" value="1"> Remover todos os cabeçalhos</label>
+  <button type="submit">Salvar</button>
+</form>
+{% endblock %}

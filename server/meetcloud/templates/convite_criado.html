@@ -2,7 +2,9 @@
 {% block title %}Convite criado — Meet{% endblock %}
 {% block content %}
 <h1>Convite criado</h1>
-<p>Envie este link para a pessoa convidada. Ele vale por 7 dias, só pode ser usado uma vez e não será mostrado novamente.</p>
-<p><code>{{ link }}</code></p>
-<p><a href="/chaves">Voltar</a></p>
+<div class="notice">
+  <p>Envie este link para a pessoa convidada. Ele vale por 7 dias, só pode ser usado uma vez e não será mostrado novamente.</p>
+  <p><code class="secret">{{ link }}</code></p>
+</div>
+<p><a href="/dono">Voltar</a></p>
 {% endblock %}

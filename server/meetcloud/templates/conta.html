@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}Conta — Meet{% endblock %}
+{% block content %}
+<h1>Conta</h1>
+<p>{{ user.email }}</p>
+{% if error %}<div class="error">{{ error }}</div>{% endif %}
+<h2>Idioma da transcrição</h2>
+<p class="muted">Vazio detecta o idioma automaticamente. Para fixar, informe o código de 2 ou 3 letras (por exemplo pt, en, es).</p>
+<form method="post" action="/conta/idioma">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label>Idioma <input type="text" name="language" maxlength="40" value="{{ user.language }}" placeholder="automático"></label>
+  <button type="submit">Salvar</button>
+</form>
+<h2>Sessões</h2>
+<form method="post" action="/sair-de-todos">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit" class="danger">Sair de todos os dispositivos</button>
+</form>
+{% endblock %}

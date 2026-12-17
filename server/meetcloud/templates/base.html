@@ -4,8 +4,26 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{% block title %}Meet{% endblock %}</title>
+<link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
+{% if nav and user %}
+<header class="top">
+  <a class="brand" href="/">Meet</a>
+  <nav>
+    <a href="/">Reuniões</a>
+    <a href="/webhooks">Webhooks</a>
+    <a href="/chaves">Chaves</a>
+    <a href="/conta">Conta</a>
+    {% if user.is_owner %}<a href="/dono">Dono</a>{% endif %}
+  </nav>
+  <form method="post" action="/sair">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <span class="who">{{ user.email }}</span>
+    <button type="submit" class="link">Sair</button>
+  </form>
+</header>
+{% endif %}
 <main>
 {% block content %}{% endblock %}
 </main>

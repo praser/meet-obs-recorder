@@ -7,10 +7,11 @@ from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.responses import PlainTextResponse
+from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from meetcloud import api, auth, config, db, links, mail
+from meetcloud import api, auth, config, db, links, mail, panel
 
 
 _TOKEN_PATH = re.compile(r"(/(?:entrar|convite|d)/)[^/?#\s\"]+")
@@ -66,7 +67,9 @@ def create_app(settings, *, conn_factory, s3, mailer, clock=time.time):
         response.headers.setdefault("Cache-Control", "no-store")
         return response
 
+    app.mount("/static", StaticFiles(directory=str(Path(__file__).parent / "static")), name="static")
     app.include_router(auth.router)
+    app.include_router(panel.router)
     app.include_router(api.router)
     app.include_router(links.router)
     return app

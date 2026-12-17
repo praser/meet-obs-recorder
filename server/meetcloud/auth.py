@@ -307,7 +307,7 @@ async def criar_convite(request: Request, user=Depends(require_owner), conn=Depe
     raw = crypto.token()
     conn.execute("INSERT INTO invites(token_hash, created_by, expires_at) VALUES (?,?,?)",
                  (crypto.hash_token(raw), user["id"], now + INVITE_TTL))
-    return render(request, "convite_criado.html", user=user, link=f"{_base(request)}/convite/{raw}")
+    return render(request, "convite_criado.html", user=user, nav=True, link=f"{_base(request)}/convite/{raw}")
 
 
 @router.post("/dono/usuarios/{user_id}/desativar")
@@ -319,7 +319,7 @@ async def desativar(request: Request, user_id: int, user=Depends(require_owner),
     conn.execute("UPDATE users SET active=0 WHERE id=?", (user_id,))
     conn.execute("UPDATE sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL",
                  (now_of(request), user_id))
-    return RedirectResponse("/chaves", status_code=303)
+    return RedirectResponse("/dono", status_code=303)
 
 
 # ---------- chaves de envio ----------
@@ -327,7 +327,7 @@ async def desativar(request: Request, user_id: int, user=Depends(require_owner),
 def _keys_page(request, conn, user, new_key=None):
     keys = conn.execute("SELECT id, label, created_at FROM api_keys WHERE user_id=? AND revoked_at IS NULL "
                         "ORDER BY id", (user["id"],)).fetchall()
-    return render(request, "chaves.html", user=user, keys=keys, new_key=new_key)
+    return render(request, "chaves.html", user=user, nav=True, keys=keys, new_key=new_key)
 
 
 @router.get("/chaves", response_class=HTMLResponse)

@@ -2,12 +2,12 @@
 {% block title %}Chaves de envio — Meet{% endblock %}
 {% block content %}
 <h1>Chaves de envio</h1>
-<p>{{ user.email }}</p>
+<p class="muted">Usadas pelo gravador no Mac para enviar os vídeos. Cada chave é mostrada uma única vez.</p>
 {% if new_key %}
-<section>
+<div class="notice">
   <p>Nova chave criada. Copie agora: ela não será mostrada novamente.</p>
-  <p><code>{{ new_key }}</code></p>
-</section>
+  <p><code class="secret">{{ new_key }}</code></p>
+</div>
 {% endif %}
 <table>
   <thead><tr><th>Nome</th><th>Criada em</th><th></th></tr></thead>
@@ -19,7 +19,7 @@
       <td>
         <form method="post" action="/chaves/{{ key.id }}/revogar">
           <input type="hidden" name="csrf" value="{{ csrf }}">
-          <button type="submit">Revogar</button>
+          <button type="submit" class="danger">Revogar</button>
         </form>
       </td>
     </tr>
@@ -33,21 +33,5 @@
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <label>Nome <input type="text" name="label" maxlength="80"></label>
   <button type="submit">Criar chave</button>
-</form>
-{% if user.is_owner %}
-<h2>Convites</h2>
-<form method="post" action="/dono/convites">
-  <input type="hidden" name="csrf" value="{{ csrf }}">
-  <button type="submit">Gerar convite</button>
-</form>
-{% endif %}
-<h2>Sessões</h2>
-<form method="post" action="/sair">
-  <input type="hidden" name="csrf" value="{{ csrf }}">
-  <button type="submit">Sair</button>
-</form>
-<form method="post" action="/sair-de-todos">
-  <input type="hidden" name="csrf" value="{{ csrf }}">
-  <button type="submit">Sair de todos os dispositivos</button>
 </form>
 {% endblock %}
