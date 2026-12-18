@@ -5,11 +5,11 @@ import { createRecorder } from '../src/recorder.js';
 const OUTPUT = '/rec/2026-12-17_14-03-22.mkv';
 const CONNECT_FAIL = 'Não foi possível conectar ao OBS. A reunião não está sendo gravada.';
 
-function fakeObs({ connectFailures = 0, recordActive = false, scenes = ['Reunião'], stopError = null, activeAfterStop = 0 } = {}) {
+function fakeObs({ notReady = 0, connectFailures = 0, recordActive = false, scenes = ['Reunião'], stopError = null, activeAfterStop = 0 } = {}) {
   let stopped = false;
   let pollsLeft = activeAfterStop;
   const obs = {
-    calls: [], connectAttempts: 0, connected: false, disconnected: false, recordActive, outputDuration: 0,
+    calls: [], connectAttempts: 0, connected: false, disconnected: false, notReady, recordActive, outputDuration: 0,
     async connect() {
       obs.connectAttempts++;
       if (obs.connectAttempts <= connectFailures) throw new Error('refused');
@@ -18,6 +18,10 @@ function fakeObs({ connectFailures = 0, recordActive = false, scenes = ['Reuniã
     async call(type, data) {
       obs.calls.push(data ? [type, data] : [type]);
       if (type === 'GetRecordStatus') {
+        if (obs.notReady > 0) {
+          obs.notReady--;
+          throw Object.assign(new Error('OBS is not ready to perform the request.'), { code: 207 });
+        }
         if (stopped) return { outputActive: pollsLeft-- > 0 };
         return { outputActive: obs.recordActive, outputDuration: obs.outputDuration };
       }
@@ -373,4 +377,27 @@ test('keeps retrying after a service worker restart', async () => {
   await rec.checkTimeouts();
   assert.equal(rec.state, 'recording');
   assert.deepEqual(notes, ['Gravação iniciada com atraso: o OBS demorou a responder.']);
+});
+
+test('waits for OBS to finish loading when it answers NotReady', async () => {
+  const { rec, obs, notes } = setup({ obs: fakeObs({ connectFailures: 1, notReady: 8 }), host: fakeHost({ running: false }) });
+  await rec.tabInCall(1, 'abc-defg-hij');
+  assert.equal(rec.state, 'recording');
+  assert.deepEqual(notes, []);
+  assert.equal(types(obs).filter((t) => t === 'GetRecordStatus').length, 9);
+  assert.ok(types(obs).includes('StartRecord'));
+});
+
+test('other request errors are not retried as NotReady', async () => {
+  const obs = fakeObs();
+  const call = obs.call;
+  obs.call = async (type, data) => {
+    if (type === 'GetRecordStatus') { obs.calls.push([type]); throw Object.assign(new Error('boom'), { code: 500 }); }
+    return call(type, data);
+  };
+  const { rec, notes } = setup({ obs });
+  await rec.tabInCall(1, 'abc-defg-hij');
+  assert.equal(rec.state, 'idle');
+  assert.deepEqual(notes, ['Falha ao iniciar a gravação: boom']);
+  assert.equal(types(obs).length, 1);
 });

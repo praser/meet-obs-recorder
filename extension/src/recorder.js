@@ -4,6 +4,9 @@ export const SCENE_NAME = 'Reunião';
 // A cold OBS start (first launch after boot or an update) can take well over 20 s.
 const CONNECT_RETRIES = 60;
 const RETRY_DELAY_MS = 1000;
+// obs-websocket answers 207 (NotReady) while OBS is still loading, even after the handshake.
+const OBS_NOT_READY = 207;
+const READY_POLLS = 60;
 // After a failed start, try again while the call lasts (on pings and the minute alarm).
 const START_RETRY_MS = 30_000;
 const PING_TIMEOUT_MS = 60_000;
@@ -128,6 +131,19 @@ export function createRecorder({
     }
   }
 
+  // The WebSocket server is up before OBS has finished loading scenes and outputs.
+  async function recordStatusWhenReady() {
+    for (let i = 0; ; i++) {
+      try {
+        return await obs.call('GetRecordStatus');
+      } catch (error) {
+        if (error.code !== OBS_NOT_READY || i >= READY_POLLS) throw error;
+      }
+      await sleep(RETRY_DELAY_MS);
+      await host.isObsRunning(); // keeps the service worker alive while OBS loads
+    }
+  }
+
   async function start() {
     const isRetry = retrying;
     state = 'starting';
@@ -143,7 +159,7 @@ export function createRecorder({
           return;
         }
       }
-      const status = await obs.call('GetRecordStatus');
+      const status = await recordStatusWhenReady();
       if (status.outputActive) {
         if (isRetry) {
           // Started by hand after our attempt failed: it is this meeting's recording, so it ends with the call.
