@@ -1,12 +1,20 @@
 import { formatRecordingName } from './filename.js';
 
 export const SCENE_NAME = 'Reunião';
-const CONNECT_RETRIES = 20;
+// A cold OBS start (first launch after boot or an update) can take well over 20 s.
+const CONNECT_RETRIES = 60;
 const RETRY_DELAY_MS = 1000;
+// obs-websocket answers 207 (NotReady) while OBS is still loading, even after the handshake.
+const OBS_NOT_READY = 207;
+const READY_POLLS = 60;
+// After a failed start, try again while the call lasts (on pings and the minute alarm).
+const START_RETRY_MS = 30_000;
 const PING_TIMEOUT_MS = 60_000;
 const FINALIZE_POLLS = 10;
 const MSG_CONNECT_FAIL = 'Não foi possível conectar ao OBS. A reunião não está sendo gravada.';
 const MSG_SCENE_MISSING = `Cena "${SCENE_NAME}" não encontrada no OBS; gravando a cena atual.`;
+const MSG_LATE_START = 'Gravação iniciada com atraso: o OBS demorou a responder.';
+const MSG_ADOPTED = 'A gravação iniciada no OBS será finalizada automaticamente ao sair da chamada.';
 
 const pad = (n) => String(n).padStart(2, '0');
 
@@ -36,7 +44,9 @@ export function createRecorder({
   let startedAt = null;
   let room = null;
   let meeting = null;
-  let startBlocked = false;
+  // Set after a failed start: later attempts only connect (never relaunch OBS) and stay quiet.
+  let retrying = false;
+  let retryAt = 0;
   const tabs = new Map(); // tabId -> { room, lastPing, meeting }
 
   if (snapshot) {
@@ -48,11 +58,12 @@ export function createRecorder({
     startedAt = snapshot.startedAt;
     room = snapshot.room;
     meeting = snapshot.meeting ?? null;
+    retrying = state === 'idle' && !!snapshot.retrying;
     for (const [id, tab] of Object.entries(snapshot.tabs ?? {})) tabs.set(Number(id), tab);
   }
 
   const persist = () =>
-    saveSnapshot({ state, mode, launchedByUs, startedAt, room, meeting, tabs: Object.fromEntries(tabs) }).catch(() => {});
+    saveSnapshot({ state, mode, launchedByUs, startedAt, room, meeting, retrying, tabs: Object.fromEntries(tabs) }).catch(() => {});
 
   // Webhooks are fire-and-forget: they never delay or break recording.
   const fire = (event, data) => {
@@ -84,8 +95,10 @@ export function createRecorder({
       await launchIfGone();
       for (let i = 0; i < CONNECT_RETRIES; i++) {
         await sleep(RETRY_DELAY_MS);
-        // OBS may still have been exiting (fast rejoin after a quit) when we checked.
+        // OBS may still have been exiting (fast rejoin after a quit) when we checked. The native
+        // message on every pass also keeps the service worker alive through a long OBS start.
         if (!launchedByUs) await launchIfGone();
+        else await host.isObsRunning();
         try {
           await obs.connect(config);
           return true;
@@ -95,21 +108,69 @@ export function createRecorder({
     }
   }
 
+  // First failure of a meeting notifies; retries fail silently until one works.
+  function startFailed(message) {
+    if (!retrying) {
+      notify(message);
+      fire('recording.failed', { meeting, error: { message } });
+    }
+    retrying = true;
+    retryAt = now().getTime() + START_RETRY_MS;
+    const keepLaunched = launchedByUs;
+    toIdle();
+    launchedByUs = keepLaunched; // still ours to quit once a retry records
+  }
+
+  async function connectForRetry(config) {
+    if (!(await host.isObsRunning())) return false;
+    try {
+      await obs.connect(config);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // The WebSocket server is up before OBS has finished loading scenes and outputs.
+  async function recordStatusWhenReady() {
+    for (let i = 0; ; i++) {
+      try {
+        return await obs.call('GetRecordStatus');
+      } catch (error) {
+        if (error.code !== OBS_NOT_READY || i >= READY_POLLS) throw error;
+      }
+      await sleep(RETRY_DELAY_MS);
+      await host.isObsRunning(); // keeps the service worker alive while OBS loads
+    }
+  }
+
   async function start() {
+    const isRetry = retrying;
     state = 'starting';
-    launchedByUs = false;
+    if (!isRetry) launchedByUs = false;
     ({ room, meeting } = tabs.values().next().value);
     await persist();
     try {
-      if (!obs.connected && !(await connectWithLaunch(await host.getConfig()))) {
-        notify(MSG_CONNECT_FAIL);
-        fire('recording.failed', { meeting, error: { message: MSG_CONNECT_FAIL } });
-        startBlocked = true;
-        toIdle();
-        return;
+      if (!obs.connected) {
+        const config = await host.getConfig();
+        const ok = isRetry ? await connectForRetry(config) : await connectWithLaunch(config);
+        if (!ok) {
+          startFailed(MSG_CONNECT_FAIL);
+          return;
+        }
       }
-      const status = await obs.call('GetRecordStatus');
+      const status = await recordStatusWhenReady();
       if (status.outputActive) {
+        if (isRetry) {
+          // Started by hand after our attempt failed: it is this meeting's recording, so it ends with the call.
+          mode = 'auto';
+          startedAt = new Date(now().getTime() - (status.outputDuration ?? 0)).toISOString();
+          state = 'recording';
+          retrying = false;
+          notify(MSG_ADOPTED);
+          fire('recording.started', { meeting });
+          return;
+        }
         mode = 'manual';
         state = 'recording';
         return;
@@ -124,12 +185,11 @@ export function createRecorder({
       mode = 'auto';
       startedAt = now().toISOString();
       state = 'recording';
+      if (isRetry) notify(MSG_LATE_START);
+      retrying = false;
       fire('recording.started', { meeting });
     } catch (error) {
-      notify(`Falha ao iniciar a gravação: ${error.message}`);
-      fire('recording.failed', { meeting, error: { message: error.message } });
-      startBlocked = true;
-      toIdle();
+      startFailed(`Falha ao iniciar a gravação: ${error.message}`);
     } finally {
       await persist();
     }
@@ -177,9 +237,17 @@ export function createRecorder({
 
   async function evaluate() {
     for (;;) {
-      if (state === 'idle' && tabs.size > 0 && !startBlocked) await start();
+      if (state === 'idle' && tabs.size > 0 && (!retrying || now().getTime() >= retryAt)) await start();
       else if (state === 'recording' && tabs.size === 0) await stop();
-      else return;
+      else {
+        if (state === 'idle' && tabs.size === 0 && retrying) {
+          // The call ended without a recording: the next one starts afresh.
+          retrying = false;
+          launchedByUs = false;
+          persist();
+        }
+        return;
+      }
     }
   }
 
@@ -194,7 +262,8 @@ export function createRecorder({
       const existing = tabs.get(tabId);
       let tabMeeting = existing?.meeting;
       if (!existing) {
-        startBlocked = false;
+        retrying = false;
+        retryAt = 0;
         tabMeeting = makeMeeting(tabRoom, now());
         fire('meeting.started', { meeting: tabMeeting });
       }
@@ -208,7 +277,7 @@ export function createRecorder({
       if (!tab) return tabRoom ? this.tabInCall(tabId, tabRoom) : chain;
       tab.lastPing = now().getTime();
       persist();
-      return chain;
+      return retrying ? kick() : chain;
     },
     tabLeft(tabId) {
       const tab = tabs.get(tabId);

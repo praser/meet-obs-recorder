@@ -67,7 +67,7 @@ test('call rejects on failure status', async () => {
   const p = client.call('SetCurrentProgramScene', { sceneName: 'X' });
   await tick();
   ws.receive({ op: 7, d: { requestId: ws.sent[1].d.requestId, requestStatus: { result: false, code: 600, comment: 'No source' } } });
-  await assert.rejects(p, { message: 'No source' });
+  await assert.rejects(p, { message: 'No source', code: 600 });
 });
 
 test('close rejects pending calls and fires onClose', async () => {

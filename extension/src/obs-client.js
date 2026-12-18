@@ -63,7 +63,9 @@ export function createObsClient({ WebSocketImpl = globalThis.WebSocket, requestT
             if (!entry) return;
             pending.delete(d.requestId);
             if (d.requestStatus?.result === false) {
-              entry.reject(new Error(d.requestStatus.comment || `Erro do OBS ${d.requestStatus.code}`));
+              const error = new Error(d.requestStatus.comment || `Erro do OBS ${d.requestStatus.code}`);
+              error.code = d.requestStatus.code;
+              entry.reject(error);
             } else {
               entry.resolve(d.responseData ?? {});
             }
