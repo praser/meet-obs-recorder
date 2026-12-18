@@ -9,7 +9,7 @@ function fakeObs({ connectFailures = 0, recordActive = false, scenes = ['Reuniã
   let stopped = false;
   let pollsLeft = activeAfterStop;
   const obs = {
-    calls: [], connectAttempts: 0, connected: false, disconnected: false,
+    calls: [], connectAttempts: 0, connected: false, disconnected: false, recordActive, outputDuration: 0,
     async connect() {
       obs.connectAttempts++;
       if (obs.connectAttempts <= connectFailures) throw new Error('refused');
@@ -19,7 +19,7 @@ function fakeObs({ connectFailures = 0, recordActive = false, scenes = ['Reuniã
       obs.calls.push(data ? [type, data] : [type]);
       if (type === 'GetRecordStatus') {
         if (stopped) return { outputActive: pollsLeft-- > 0 };
-        return { outputActive: recordActive };
+        return { outputActive: obs.recordActive, outputDuration: obs.outputDuration };
       }
       if (type === 'GetSceneList') return { scenes: scenes.map((sceneName) => ({ sceneName })) };
       if (type === 'StopRecord') { obs.beforeStop?.(); if (stopError) throw new Error(stopError); stopped = true; return { outputPath: OUTPUT }; }
@@ -90,12 +90,12 @@ test('does not quit OBS it did not open', async () => {
   assert.ok(!host.log.includes('quit'));
 });
 
-test('gives up after 20 s and notifies', async () => {
+test('gives up after 60 s and notifies', async () => {
   const { rec, obs, host, notes } = setup({ obs: fakeObs({ connectFailures: Infinity }), host: fakeHost({ running: false }) });
   await rec.tabInCall(1, 'abc-defg-hij');
   assert.equal(rec.state, 'idle');
   assert.deepEqual(notes, [CONNECT_FAIL]);
-  assert.equal(obs.connectAttempts, 21);
+  assert.equal(obs.connectAttempts, 61);
   assert.ok(!types(obs).includes('StartRecord'));
   assert.ok(host.log.includes('launch'));
 });
@@ -289,4 +289,88 @@ test('webhook errors do not change the flow', async () => {
   await rec.tabLeft(1);
   assert.equal(rec.state, 'idle');
   assert.ok(types(obs).includes('StopRecord'));
+});
+
+// OBS launched but slow to answer: the first start fails after the full wait.
+const SLOW = 61;
+
+test('retries a failed start while in the call and records late', async () => {
+  const { rec, obs, host, notes, clock } = setup({ obs: fakeObs({ connectFailures: SLOW }), host: fakeHost({ running: [false, true] }) });
+  await rec.tabInCall(1, 'abc-defg-hij');
+  assert.equal(rec.state, 'idle');
+  clock.t += 10_000;
+  await rec.tabPing(1, 'abc-defg-hij');
+  assert.equal(obs.connectAttempts, SLOW, 'no retry before 30 s');
+  clock.t += 25_000;
+  await rec.tabPing(1, 'abc-defg-hij');
+  assert.equal(rec.state, 'recording');
+  assert.deepEqual(notes, [CONNECT_FAIL, 'Gravação iniciada com atraso: o OBS demorou a responder.']);
+  assert.equal(host.log.filter((l) => l === 'launch').length, 1);
+  await rec.tabLeft(1);
+  assert.ok(types(obs).includes('StopRecord'));
+  assert.equal(host.log.at(-1), 'quit', 'OBS we launched is closed at the end');
+});
+
+test('retries on the minute alarm too, without notifying again', async () => {
+  const { rec, obs, notes, clock } = setup({ obs: fakeObs({ connectFailures: SLOW + 1 }), host: fakeHost({ running: [false, true] }) });
+  await rec.tabInCall(1, 'abc-defg-hij');
+  clock.t += 31_000;
+  await rec.checkTimeouts();
+  assert.equal(rec.state, 'idle');
+  clock.t += 20_000;
+  rec.tabPing(1, 'abc-defg-hij');
+  clock.t += 11_000;
+  await rec.checkTimeouts();
+  assert.equal(rec.state, 'recording');
+  assert.equal(obs.connectAttempts, SLOW + 2);
+  assert.deepEqual(notes, [CONNECT_FAIL, 'Gravação iniciada com atraso: o OBS demorou a responder.']);
+});
+
+test('a retry never relaunches an OBS that was closed', async () => {
+  const { rec, obs, host, clock } = setup({ obs: fakeObs({ connectFailures: SLOW }), host: fakeHost({ running: [false, true, false] }) });
+  await rec.tabInCall(1, 'abc-defg-hij');
+  clock.t += 31_000;
+  await rec.tabPing(1, 'abc-defg-hij');
+  assert.equal(rec.state, 'idle');
+  assert.equal(obs.connectAttempts, SLOW);
+  assert.equal(host.log.filter((l) => l === 'launch').length, 1);
+});
+
+test('a recording started by hand after a failed start is stopped with the call', async () => {
+  const { rec, obs, host, notes, clock } = setup({ obs: fakeObs({ connectFailures: SLOW }), host: fakeHost({ running: [false, true] }) });
+  await rec.tabInCall(1, 'abc-defg-hij');
+  obs.recordActive = true;
+  obs.outputDuration = 120_000;
+  clock.t += 180_000;
+  await rec.tabPing(1, 'abc-defg-hij');
+  assert.equal(rec.state, 'recording');
+  assert.ok(!types(obs).includes('StartRecord'));
+  assert.equal(notes[1], 'A gravação iniciada no OBS será finalizada automaticamente ao sair da chamada.');
+  await rec.tabLeft(1);
+  assert.ok(types(obs).includes('StopRecord'));
+  assert.deepEqual(host.log.find((l) => l[0] === 'rename')[2], '2026-12-17 14-04 Meet abc-defg-hij');
+  assert.deepEqual(names(host), ['meeting.started', 'recording.failed', 'recording.started', 'meeting.finished', 'recording.finished']);
+});
+
+test('a call that ends during retries leaves the next call a fresh start', async () => {
+  const { rec, obs, host, notes } = setup({ obs: fakeObs({ connectFailures: SLOW }), host: fakeHost({ running: false }) });
+  await rec.tabInCall(1, 'abc-defg-hij');
+  await rec.tabLeft(1);
+  assert.equal(rec.state, 'idle');
+  await rec.tabInCall(2, 'xyz-wxyz-xyz');
+  // A retry would have given up (OBS reported as not running); a fresh start connects at once.
+  assert.equal(rec.state, 'recording');
+  assert.deepEqual(notes, [CONNECT_FAIL]);
+  assert.equal(obs.connectAttempts, SLOW + 1);
+});
+
+test('keeps retrying after a service worker restart', async () => {
+  const first = setup({ obs: fakeObs({ connectFailures: SLOW }), host: fakeHost({ running: [false, true] }) });
+  await first.rec.tabInCall(1, 'abc-defg-hij');
+  const snapshot = first.snaps.at(-1);
+  assert.equal(snapshot.retrying, true);
+  const { rec, notes } = setup({ snapshot });
+  await rec.checkTimeouts();
+  assert.equal(rec.state, 'recording');
+  assert.deepEqual(notes, ['Gravação iniciada com atraso: o OBS demorou a responder.']);
 });

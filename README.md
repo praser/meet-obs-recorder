@@ -249,6 +249,9 @@ Se mover a pasta do projeto, rode `./install.sh` de novo.
 - **Nada acontece:** em `chrome://extensions`, clique em *service worker* no card da extensão e veja o console.
 - **"Não foi possível conectar ao OBS":** confira em OBS → *Ferramentas → Configurações do servidor WebSocket*
   que o servidor está ligado; rode `./install.sh` de novo com o OBS fechado.
+  A extensão espera até 60 s o OBS abrir e, se ele ainda não responder, continua tentando a cada 30 s
+  enquanto você estiver na chamada; quando conseguir, avisa "Gravação iniciada com atraso". Se você
+  iniciar a gravação à mão nesse meio-tempo, ela é finalizada automaticamente ao sair da chamada.
 - **"Specified native messaging host not found":** rode `./install.sh` e recarregue a extensão.
 
 ## Desenvolvimento
